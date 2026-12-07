@@ -1,6 +1,7 @@
 # Falha consecutiva: Minimum(CheckSuccess) < 1 em N de N períodos. Ausência de dado também é
 # falha (breaching): se a Lambda parar de rodar, o alarme dispara.
 resource "aws_cloudwatch_metric_alarm" "target_failing" {
+  provider = aws.alarms
   for_each = local.targets_by_name
 
   alarm_name          = "${local.prefix}-${each.key}-failing"
@@ -22,6 +23,7 @@ resource "aws_cloudwatch_metric_alarm" "target_failing" {
 # Latência alta: Average(CheckLatency) acima do limiar em 2 de 3 períodos. Dado ausente não
 # conta (falha já é coberta pelo alarme acima).
 resource "aws_cloudwatch_metric_alarm" "target_latency" {
+  provider = aws.alarms
   for_each = local.targets_by_name
 
   alarm_name          = "${local.prefix}-${each.key}-latency-high"
@@ -42,6 +44,8 @@ resource "aws_cloudwatch_metric_alarm" "target_latency" {
 
 # O próprio monitor quebrado (config inválida, falta de permissão para PutMetricData...).
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
+  provider = aws.alarms
+
   alarm_name          = "${local.prefix}-lambda-errors"
   alarm_description   = "A Lambda do monitor terminou com erro."
   namespace           = "AWS/Lambda"
