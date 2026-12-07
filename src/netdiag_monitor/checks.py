@@ -1,4 +1,4 @@
-"""Checagens DNS e HTTP (núcleo testável com dublês)."""
+"""Checagens DNS, HTTP e TCP (núcleo testável com dublês)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from netdiag_monitor.adapters import Clock, HttpGet, Resolver, http_get, system_resolve
+from netdiag_monitor.adapters import (
+    Clock,
+    HttpGet,
+    Resolver,
+    TcpConnect,
+    http_get,
+    system_resolve,
+    tcp_connect,
+)
 from netdiag_monitor.config import Target
 
 
@@ -80,11 +88,31 @@ def check_http(
     return CheckResult(target.name, target.type, True, elapsed_ms, detail=detail)
 
 
+def check_tcp(
+    target: Target, *, tcp_connect: TcpConnect = tcp_connect, clock: Clock = time.perf_counter
+) -> CheckResult:
+    """Conecta em ``target.host:target.port``; sucesso se o handshake completar no timeout."""
+    assert target.host is not None and target.port is not None
+    detail = {"port": target.port}
+    start = clock()
+    try:
+        tcp_connect(target.host, target.port, target.timeout)
+    except TimeoutError:
+        clock()
+        return _fail(target, f"timeout após {target.timeout:g}s", detail)
+    except OSError as exc:
+        clock()
+        return _fail(target, _describe(exc), detail)
+    elapsed_ms = (clock() - start) * 1000
+    return CheckResult(target.name, target.type, True, elapsed_ms, detail=detail)
+
+
 def run_checks(
     targets: Sequence[Target],
     *,
     resolver: Resolver = system_resolve,
     http_get: HttpGet = http_get,
+    tcp_connect: TcpConnect = tcp_connect,
     clock: Clock = time.perf_counter,
 ) -> list[CheckResult]:
     """Checa todos os alvos em sequência; exceção inesperada em um alvo vira falha dele."""
@@ -93,6 +121,8 @@ def run_checks(
         try:
             if target.type == "dns":
                 result = check_dns(target, resolver=resolver, clock=clock)
+            elif target.type == "tcp":
+                result = check_tcp(target, tcp_connect=tcp_connect, clock=clock)
             else:
                 result = check_http(target, http_get=http_get, clock=clock)
         except Exception as exc:

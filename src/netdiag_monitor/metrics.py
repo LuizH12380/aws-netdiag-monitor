@@ -9,6 +9,8 @@ from typing import Any, Protocol
 from netdiag_monitor.checks import CheckResult
 
 NAMESPACE = "NetDiagMonitor"
+# O tempo de handshake TCP é quase um RTT; não se mistura com a latência DNS/HTTP (ADR 0006).
+LATENCY_METRIC = {"tcp": "TcpConnectTime"}
 BATCH_SIZE = 20  # conservador: limite histórico do PutMetricData, aceito por qualquer emulador
 
 
@@ -19,8 +21,9 @@ class MetricsClient(Protocol):
 def build_metric_data(
     results: Sequence[CheckResult], *, timestamp: datetime
 ) -> list[dict[str, Any]]:
-    """Monta os pontos: ``CheckSuccess`` por alvo, ``CheckLatency`` só em sucesso e
-    ``FailedTargets`` (sem dimensão) uma vez por execução."""
+    """Monta os pontos: ``CheckSuccess`` por alvo; em sucesso, ``TcpConnectTime`` para alvos
+    ``tcp`` ou ``CheckLatency`` para os demais; e ``FailedTargets`` (sem dimensão) uma vez
+    por execução."""
     data: list[dict[str, Any]] = []
     for result in results:
         dims = [{"Name": "Target", "Value": result.target}]
@@ -36,7 +39,7 @@ def build_metric_data(
         if result.ok and result.latency_ms is not None:
             data.append(
                 {
-                    "MetricName": "CheckLatency",
+                    "MetricName": LATENCY_METRIC.get(result.type, "CheckLatency"),
                     "Dimensions": dims,
                     "Timestamp": timestamp,
                     "Value": round(result.latency_ms, 3),
