@@ -54,6 +54,31 @@ def test_run_checa_publica_e_loga():
 
 
 @mock_aws
+def test_alvo_tcp_de_ponta_a_ponta():
+    cloudwatch = boto3.client("cloudwatch", region_name="us-east-1")
+    lines = []
+    calls = []
+
+    summary = handler.run(
+        {
+            "TARGETS_JSON": json.dumps(
+                [{"name": "t", "type": "tcp", "host": "example.com", "port": 443}]
+            )
+        },
+        cloudwatch=cloudwatch,
+        tcp_connect=lambda host, port, timeout: calls.append((host, port, timeout)),
+        clock=ticking_clock(),
+        write=lines.append,
+    )
+
+    assert calls == [("example.com", 443, 3.0)]
+    assert summary["failed"] == 0
+    assert summary["results"][0]["port"] == 443
+    metrics = cloudwatch.list_metrics(Namespace="NetDiagMonitor")["Metrics"]
+    assert {m["MetricName"] for m in metrics} == {"CheckSuccess", "TcpConnectTime", "FailedTargets"}
+
+
+@mock_aws
 def test_namespace_configuravel():
     cloudwatch = boto3.client("cloudwatch", region_name="us-east-1")
 

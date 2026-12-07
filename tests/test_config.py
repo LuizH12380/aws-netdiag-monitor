@@ -52,8 +52,67 @@ def test_nome_duplicado_e_rejeitado():
         load_targets(raw)
 
 
+def test_alvo_tcp_valido():
+    targets = load_targets(
+        [{"name": "example-https-port", "type": "tcp", "host": "example.com", "port": 443}]
+    )
+
+    assert targets == [
+        Target(
+            name="example-https-port",
+            type="tcp",
+            host="example.com",
+            port=443,
+            timeout=DEFAULT_TIMEOUT,
+        )
+    ]
+
+
+def test_alvo_tcp_aceita_limiar_de_conexao_do_terraform():
+    targets = load_targets(
+        [
+            {
+                "name": "db",
+                "type": "tcp",
+                "host": "192.0.2.20",
+                "port": 5432,
+                "timeout": 1,
+                "connect_threshold_ms": 200,
+            }
+        ]
+    )
+
+    assert targets[0].port == 5432
+    assert targets[0].timeout == 1.0
+
+
+@pytest.mark.parametrize(
+    "port", [None, 0, 65536, -1, "443", 443.5, True], ids=lambda p: f"port={p!r}"
+)
+def test_porta_tcp_invalida_e_rejeitada(port):
+    item = {"name": "t", "type": "tcp", "host": "example.com"}
+    if port is not None:
+        item["port"] = port
+
+    with pytest.raises(ConfigError, match="port"):
+        load_targets([item])
+
+
+def test_alvo_tcp_exige_host():
+    with pytest.raises(ConfigError, match="host"):
+        load_targets([{"name": "t", "type": "tcp", "port": 443}])
+
+
+def test_porta_inteira_vinda_do_terraform_como_float_e_aceita():
+    # jsonencode do Terraform serializa number inteiro como 443, mas aceitar 443.0 evita surpresa
+    targets = load_targets([{"name": "t", "type": "tcp", "host": "example.com", "port": 443.0}])
+
+    assert targets[0].port == 443
+    assert isinstance(targets[0].port, int)
+
+
 def test_tipo_nao_suportado_e_rejeitado():
-    with pytest.raises(ConfigError, match=r"dns.*http"):
+    with pytest.raises(ConfigError, match=r"dns.*http.*tcp"):
         load_targets([{"name": "p", "type": "icmp", "host": "192.0.2.1"}])
 
 
