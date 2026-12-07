@@ -79,12 +79,12 @@ def _parse_target(index: int, item: Any) -> Target:
 
     url = item.get("url")
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-        raise ConfigError(f"alvo {name!r}: alvos http exigem 'url' começando com http:// ou https://")
+        raise ConfigError(
+            f"alvo {name!r}: alvos http exigem 'url' começando com http:// ou https://"
+        )
     expected = item.get("expected_status")
     if expected is not None and (
         isinstance(expected, bool) or not isinstance(expected, int) or not 100 <= expected <= 599
     ):
         raise ConfigError(f"alvo {name!r}: 'expected_status' deve ser um status HTTP (100-599)")
-    return Target(
-        name=name, type=kind, url=url, timeout=float(timeout), expected_status=expected
-    )
+    return Target(name=name, type=kind, url=url, timeout=float(timeout), expected_status=expected)
