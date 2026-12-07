@@ -126,9 +126,17 @@ terraform apply -var use_localstack=true \
 Invocando a Lambda (com boto3, credenciais `test`/`test`):
 
 ```python
-import boto3, json
-lam = boto3.client("lambda", endpoint_url="http://localhost:4566", region_name="us-east-1",
-                   aws_access_key_id="test", aws_secret_access_key="test")
+import json
+
+import boto3
+
+lam = boto3.client(
+    "lambda",
+    endpoint_url="http://localhost:4566",
+    region_name="us-east-1",
+    aws_access_key_id="test",
+    aws_secret_access_key="test",
+)
 print(json.loads(lam.invoke(FunctionName="netdiag-monitor-dev")["Payload"].read()))
 ```
 
