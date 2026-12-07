@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate*
+.terraform.tfstate.lock.info
+crash.log
+*.tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.auto.tfvars
+terraform.tfvars
+
+# Artefatos de build da Lambda
+*.zip
+build/
+
+# Segredos e ambiente local
+.env
+.env.*
+*.pem
+.claude/settings.local.json
+
+# Editores / SO
+.idea/
+.vscode/
+.DS_Store

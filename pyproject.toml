@@ -1,0 +1,40 @@
+[project]
+name = "aws-netdiag-monitor"
+version = "0.1.0"
+description = "Monitor de rede serverless (Lambda + EventBridge + CloudWatch + SNS) com observabilidade, em Terraform."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Luiz Henrique de Jesus" }]
+requires-python = ">=3.12"
+# Em produção a Lambda usa só a stdlib + o boto3 que já vem no runtime python3.13.
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "boto3>=1.35",
+    "moto[cloudwatch]>=5.0",
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers -m \"not integration\""
+markers = [
+    "integration: testes contra a LocalStack (rode com -m integration; exigem LocalStack e terraform)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["netdiag_monitor"]
