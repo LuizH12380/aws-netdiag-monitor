@@ -1,0 +1,91 @@
+from datetime import UTC, datetime, timedelta
+
+import boto3
+import pytest
+from moto import mock_aws
+
+from netdiag_monitor.checks import CheckResult
+from netdiag_monitor.metrics import NAMESPACE, build_metric_data, publish_metrics
+
+NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+OK = CheckResult(target="example-http", type="http", ok=True, latency_ms=50.0)
+FAIL = CheckResult(target="example-dns", type="dns", ok=False, error="timeout")
+
+
+def test_um_sucesso_e_uma_falha():
+    data = build_metric_data([OK, FAIL], timestamp=NOW)
+
+    def find(name, target=None):
+        dims = [] if target is None else [{"Name": "Target", "Value": target}]
+        return [d for d in data if d["MetricName"] == name and d["Dimensions"] == dims]
+
+    assert find("CheckSuccess", "example-http")[0]["Value"] == 1
+    assert find("CheckLatency", "example-http")[0]["Value"] == 50.0
+    assert find("CheckLatency", "example-http")[0]["Unit"] == "Milliseconds"
+    assert find("CheckSuccess", "example-dns")[0]["Value"] == 0
+    assert find("CheckLatency", "example-dns") == []
+    assert find("FailedTargets")[0]["Value"] == 1
+    assert find("FailedTargets")[0]["Unit"] == "Count"
+    assert len(data) == 4
+    assert all(d["Timestamp"] == NOW for d in data)
+
+
+def test_namespace_padrao():
+    assert NAMESPACE == "NetDiagMonitor"
+
+
+class RecordingClient:
+    def __init__(self):
+        self.calls = []
+
+    def put_metric_data(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+def test_muitos_alvos_sao_enviados_em_lotes_de_20():
+    results = [CheckResult(target=f"t{i}", type="dns", ok=True, latency_ms=1.0) for i in range(15)]
+    data = build_metric_data(results, timestamp=NOW)  # 15*2 + 1 = 31 pontos
+    client = RecordingClient()
+
+    calls = publish_metrics(client, data, namespace="Teste")
+
+    assert calls == 2
+    assert [len(c["MetricData"]) for c in client.calls] == [20, 11]
+    assert all(c["Namespace"] == "Teste" for c in client.calls)
+
+
+def test_sem_pontos_nao_chama_api():
+    client = RecordingClient()
+
+    assert publish_metrics(client, []) == 0
+    assert client.calls == []
+
+
+def test_erro_da_api_nao_e_engolido():
+    class Broken:
+        def put_metric_data(self, **kwargs):
+            raise RuntimeError("AccessDenied")
+
+    with pytest.raises(RuntimeError):
+        publish_metrics(Broken(), build_metric_data([OK], timestamp=NOW))
+
+
+@mock_aws
+def test_publica_no_cloudwatch_moto():
+    client = boto3.client("cloudwatch", region_name="us-east-1")
+    now = datetime.now(UTC)
+
+    publish_metrics(client, build_metric_data([OK, FAIL], timestamp=now))
+
+    stats = client.get_metric_statistics(
+        Namespace=NAMESPACE,
+        MetricName="CheckSuccess",
+        Dimensions=[{"Name": "Target", "Value": "example-dns"}],
+        StartTime=now - timedelta(minutes=5),
+        EndTime=now + timedelta(minutes=5),
+        Period=60,
+        Statistics=["Minimum"],
+    )
+    assert [p["Minimum"] for p in stats["Datapoints"]] == [0.0]
+    names = {m["MetricName"] for m in client.list_metrics(Namespace=NAMESPACE)["Metrics"]}
+    assert names == {"CheckSuccess", "CheckLatency", "FailedTargets"}
