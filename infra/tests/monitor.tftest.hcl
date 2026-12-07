@@ -6,6 +6,9 @@ mock_provider "aws" {
   mock_resource "aws_cloudwatch_metric_alarm" {
     defaults = { arn = "arn:aws:cloudwatch:us-east-1:000000000000:alarm:mock" }
   }
+  mock_resource "aws_cloudwatch_composite_alarm" {
+    defaults = { arn = "arn:aws:cloudwatch:us-east-1:000000000000:alarm:mock-composite" }
+  }
 }
 
 mock_provider "aws" {
@@ -155,13 +158,13 @@ run "dashboard_tem_metricas_dos_alvos_e_alarmes" {
   command = apply
 
   assert {
-    condition     = length(jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets) == 6
-    error_message = "Dashboard deve ter 6 widgets."
+    condition     = length(jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets) == 7
+    error_message = "Sem alvos tcp, o dashboard deve ter 7 widgets (inclui o de burn rate, sem o de TCP)."
   }
 
   assert {
-    condition     = length([for w in jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets : w if w.type == "alarm"][0].properties.alarms) == 5
-    error_message = "Widget de alarmes deve listar os 5 alarmes."
+    condition     = length([for w in jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets : w if w.type == "alarm"][0].properties.alarms) == 7
+    error_message = "Widget de alarmes deve listar falha, latência e burn rate (composto) por alvo + erro da Lambda."
   }
 }
 
@@ -207,5 +210,197 @@ run "assinatura_de_email_opcional" {
   assert {
     condition     = length(aws_sns_topic_subscription.email) == 1 && aws_sns_topic_subscription.email[0].protocol == "email"
     error_message = "Com alarm_email deve existir assinatura por e-mail."
+  }
+}
+
+# ------------------------------------------------------------------ alvos TCP
+
+run "alvo_tcp_tem_alarme_proprio" {
+  command = apply
+
+  variables {
+    targets = [
+      { name = "example-dns", type = "dns", host = "example.com" },
+      { name = "db-tcp", type = "tcp", host = "192.0.2.20", port = 5432, connect_threshold_ms = 200 },
+      { name = "https-tcp", type = "tcp", host = "example.com", port = 443, timeout = 2 },
+    ]
+  }
+
+  assert {
+    condition     = keys(aws_cloudwatch_metric_alarm.target_latency) == ["example-dns"]
+    error_message = "Alarme de CheckLatency só para alvos dns/http."
+  }
+
+  assert {
+    condition     = toset(keys(aws_cloudwatch_metric_alarm.target_tcp_connect)) == toset(["db-tcp", "https-tcp"])
+    error_message = "Cada alvo tcp deve ter o alarme de conexão lenta."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.target_tcp_connect["db-tcp"].alarm_name == "netdiag-monitor-dev-db-tcp-tcp-connect-slow" &&
+      aws_cloudwatch_metric_alarm.target_tcp_connect["db-tcp"].metric_name == "TcpConnectTime" &&
+      aws_cloudwatch_metric_alarm.target_tcp_connect["db-tcp"].threshold == 200 &&
+      aws_cloudwatch_metric_alarm.target_tcp_connect["https-tcp"].threshold == 300 &&
+      aws_cloudwatch_metric_alarm.target_tcp_connect["db-tcp"].treat_missing_data == "notBreaching" &&
+      aws_cloudwatch_metric_alarm.target_tcp_connect["db-tcp"].alarm_actions == toset([aws_sns_topic.alerts.arn])
+    )
+    error_message = "Alarme TCP: métrica TcpConnectTime, limiar do alvo ou padrão de 300 ms, notifica o SNS."
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.target_failing) == 3
+    error_message = "Alvos tcp também têm o alarme de falha consecutiva (SLI comum)."
+  }
+
+  assert {
+    condition = jsondecode(aws_lambda_function.monitor.environment[0].variables.TARGETS_JSON)[1] == {
+      name = "db-tcp", type = "tcp", host = "192.0.2.20", port = 5432, timeout = 3
+    }
+    error_message = "TARGETS_JSON do alvo tcp deve levar a porta e omitir connect_threshold_ms."
+  }
+
+  assert {
+    condition = length([
+      for w in jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets : w
+      if w.type == "metric" && strcontains(w.properties.title, "TCP")
+    ]) == 1
+    error_message = "Com alvos tcp, o dashboard deve ter o widget de tempo de conexão TCP."
+  }
+}
+
+run "alvo_tcp_sem_porta_e_rejeitado" {
+  command = plan
+
+  variables {
+    targets = [{ name = "t", type = "tcp", host = "example.com" }]
+  }
+
+  expect_failures = [var.targets]
+}
+
+run "alvo_tcp_com_porta_invalida_e_rejeitado" {
+  command = plan
+
+  variables {
+    targets = [{ name = "t", type = "tcp", host = "example.com", port = 70000 }]
+  }
+
+  expect_failures = [var.targets]
+}
+
+# ------------------------------------------------------------------ burn rate do SLO
+
+run "burn_rate_multi_janela" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, a in aws_cloudwatch_metric_alarm.slo_burn_long :
+      a.threshold == 14.4 && a.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      a.evaluation_periods == 1 && a.treat_missing_data == "notBreaching" &&
+      [for q in a.metric_query : q.metric[0].period if q.id == "success"][0] == 3600 &&
+      [for q in a.metric_query : q.metric[0].stat if q.id == "success"][0] == "Average" &&
+      [for q in a.metric_query : q.metric[0].metric_name if q.id == "success"][0] == "CheckSuccess" &&
+      [for q in a.metric_query : q.expression if q.id == "burn_rate"][0] == "(1 - success) * 100 / (100 - 99)"
+    ])
+    error_message = "Janela longa: 1 h, Average(CheckSuccess), burn rate = (1 - SLI) / (1 - SLO) >= 14.4."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, a in aws_cloudwatch_metric_alarm.slo_burn_short :
+      a.threshold == 14.4 &&
+      [for q in a.metric_query : q.metric[0].period if q.id == "success"][0] == 300
+    ])
+    error_message = "Janela curta: 5 min com o mesmo limiar."
+  }
+
+  assert {
+    condition = alltrue([
+      for a in concat(values(aws_cloudwatch_metric_alarm.slo_burn_long), values(aws_cloudwatch_metric_alarm.slo_burn_short)) :
+      length(a.alarm_actions) == 0 && length(a.ok_actions) == 0
+    ])
+    error_message = "Só o alarme composto notifica; as janelas isoladas não."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_composite_alarm.slo_fast_burn["example-http"].alarm_name == "netdiag-monitor-dev-example-http-slo-fast-burn" &&
+      aws_cloudwatch_composite_alarm.slo_fast_burn["example-http"].alarm_rule == "ALARM(\"netdiag-monitor-dev-example-http-burn-rate-60m\") AND ALARM(\"netdiag-monitor-dev-example-http-burn-rate-5m\")" &&
+      aws_cloudwatch_composite_alarm.slo_fast_burn["example-http"].alarm_actions == toset([aws_sns_topic.alerts.arn]) &&
+      aws_cloudwatch_composite_alarm.slo_fast_burn["example-http"].ok_actions == toset([aws_sns_topic.alerts.arn])
+    )
+    error_message = "Composto: ALARM(longo) AND ALARM(curto), notificando o SNS."
+  }
+}
+
+run "burn_rate_com_slo_e_janelas_customizados" {
+  command = plan
+
+  variables {
+    slo_target_percent             = 99.5
+    burn_rate_threshold            = 6
+    burn_rate_long_window_minutes  = 360
+    burn_rate_short_window_minutes = 30
+  }
+
+  assert {
+    condition = (
+      [for q in aws_cloudwatch_metric_alarm.slo_burn_long["example-dns"].metric_query : q.expression if q.id == "burn_rate"][0] == "(1 - success) * 100 / (100 - 99.5)" &&
+      [for q in aws_cloudwatch_metric_alarm.slo_burn_long["example-dns"].metric_query : q.metric[0].period if q.id == "success"][0] == 21600 &&
+      [for q in aws_cloudwatch_metric_alarm.slo_burn_short["example-dns"].metric_query : q.metric[0].period if q.id == "success"][0] == 1800 &&
+      aws_cloudwatch_metric_alarm.slo_burn_long["example-dns"].threshold == 6
+    )
+    error_message = "SLO, limiar e janelas devem vir das variáveis."
+  }
+}
+
+run "burn_rate_inalcancavel_e_rejeitado" {
+  command = plan
+
+  variables {
+    burn_rate_threshold = 200
+  }
+
+  expect_failures = [var.burn_rate_threshold]
+}
+
+run "janela_curta_maior_que_a_longa_e_rejeitada" {
+  command = plan
+
+  variables {
+    burn_rate_long_window_minutes  = 30
+    burn_rate_short_window_minutes = 60
+  }
+
+  expect_failures = [var.burn_rate_short_window_minutes]
+}
+
+run "janela_curta_menor_que_o_intervalo_e_rejeitada" {
+  command = plan
+
+  variables {
+    check_interval_minutes         = 10
+    burn_rate_short_window_minutes = 5
+  }
+
+  expect_failures = [var.burn_rate_short_window_minutes]
+}
+
+run "burn_rate_desligado" {
+  command = plan
+
+  variables {
+    burn_rate_alarm_enabled = false
+  }
+
+  assert {
+    condition = (
+      length(aws_cloudwatch_metric_alarm.slo_burn_long) == 0 &&
+      length(aws_cloudwatch_metric_alarm.slo_burn_short) == 0 &&
+      length(aws_cloudwatch_composite_alarm.slo_fast_burn) == 0
+    )
+    error_message = "Com burn_rate_alarm_enabled = false nenhum alarme de burn rate é criado."
   }
 }
