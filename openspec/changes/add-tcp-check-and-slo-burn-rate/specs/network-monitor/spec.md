@@ -1,0 +1,86 @@
+## ADDED Requirements
+
+### Requirement: Checagem TCP
+The monitor SHALL open a TCP connection to `host:port` of each `tcp` target and record success with the connection time in milliseconds when the handshake completes within the target `timeout`, closing the connection without sending data; refused connections, unreachable networks, name resolution errors and timeouts MUST be recorded as failures.
+
+#### Scenario: Porta aberta
+- **WHEN** a conexão com `example.com:443` completa em 15 ms
+- **THEN** o resultado é sucesso com latência de 15 ms e a porta 443 no detalhe
+
+#### Scenario: Conexão recusada
+- **WHEN** o host responde com recusa de conexão
+- **THEN** o resultado é falha com a mensagem do erro e sem latência
+
+#### Scenario: Timeout de conexão
+- **WHEN** o handshake não completa dentro do `timeout` do alvo
+- **THEN** o resultado é falha com erro de timeout
+
+### Requirement: Alarme de burn rate do SLO
+The infrastructure SHALL create, for each target when `burn_rate_alarm_enabled` is true, two metric math alarms computing the error budget burn rate `(1 - Average(CheckSuccess)) / (1 - SLO)` over a long window (default 60 minutes) and a short window (default 5 minutes), and one composite alarm that MUST go to ALARM only when both windows are at or above the burn rate threshold (default 14.4); only the composite alarm SHALL notify the SNS topic.
+
+#### Scenario: Alarme composto multi-janela
+- **WHEN** a infraestrutura é aplicada com o SLO padrão de 99% e um alvo
+- **THEN** existem os alarmes de janela longa (período de 3600 s) e curta (período de 300 s) com limiar 14,4 e um alarme composto `ALARM(longo) AND ALARM(curto)` que notifica o tópico SNS
+
+#### Scenario: Limiar inalcançável
+- **WHEN** o limiar de burn rate multiplicado pelo orçamento de erro passa de 1 (ex.: limiar 200 com SLO de 99%)
+- **THEN** o plano é rejeitado pela validação de variáveis
+
+#### Scenario: Burn rate desligado
+- **WHEN** `burn_rate_alarm_enabled` é falso
+- **THEN** nenhum alarme de burn rate é criado
+
+## MODIFIED Requirements
+
+### Requirement: Configuração de alvos
+The monitor SHALL load its targets from a JSON list where each target has a unique `name`, a `type` of `dns`, `http` or `tcp`, a `host` (dns), a `url` (http) or a `host` and `port` between 1 and 65535 (tcp), and an optional `timeout` defaulting to 3 seconds; invalid configuration MUST be rejected before any check runs.
+
+#### Scenario: Lista válida
+- **WHEN** a configuração contém um alvo `dns` com `host` e um alvo `http` com `url`
+- **THEN** os dois alvos são carregados com `timeout` de 3 segundos quando omitido
+
+#### Scenario: Alvo TCP válido
+- **WHEN** a configuração contém um alvo `tcp` com `host` igual a `example.com` e `port` igual a 443
+- **THEN** o alvo é carregado com host, porta e `timeout` de 3 segundos
+
+#### Scenario: Porta TCP inválida
+- **WHEN** um alvo `tcp` não tem `port` ou tem `port` fora de 1-65535
+- **THEN** a configuração é rejeitada com erro que cita `port`
+
+#### Scenario: Nome duplicado
+- **WHEN** dois alvos têm o mesmo `name`
+- **THEN** a configuração é rejeitada com erro que cita o nome repetido
+
+#### Scenario: Tipo não suportado
+- **WHEN** um alvo tem `type` igual a `icmp`
+- **THEN** a configuração é rejeitada com erro informando os tipos suportados (`dns`, `http`, `tcp`)
+
+### Requirement: Métricas no CloudWatch
+The monitor SHALL publish, in namespace `NetDiagMonitor` with dimension `Target`, a `CheckSuccess` metric (1 or 0) for every target, a `CheckLatency` metric in milliseconds for every successful `dns` or `http` target and a `TcpConnectTime` metric in milliseconds for every successful `tcp` target, plus a `FailedTargets` count without dimensions once per execution.
+
+#### Scenario: Um sucesso e uma falha
+- **WHEN** uma execução tem um alvo com sucesso (50 ms) e um com falha
+- **THEN** são publicados `CheckSuccess`=1 e `CheckLatency`=50 para o primeiro, `CheckSuccess`=0 para o segundo e `FailedTargets`=1
+
+#### Scenario: Alvo TCP com sucesso
+- **WHEN** um alvo `tcp` conecta em 15 ms
+- **THEN** são publicados `CheckSuccess`=1 e `TcpConnectTime`=15 para ele, e nenhum `CheckLatency`
+
+#### Scenario: Muitos alvos
+- **WHEN** a execução gera mais de 20 pontos de métrica
+- **THEN** os pontos são enviados em lotes de no máximo 20 por chamada
+
+### Requirement: Infraestrutura e alarmes
+The infrastructure SHALL schedule the Lambda with an EventBridge rule, create per-target alarms for consecutive failures, high latency for `dns` and `http` targets and slow TCP connection (`TcpConnectTime`) for `tcp` targets, plus a Lambda error alarm, all notifying an SNS topic, and a CloudWatch dashboard; the Lambda role MUST only be allowed to write its own log group and put metrics in the `NetDiagMonitor` namespace.
+
+#### Scenario: Alarmes por alvo
+- **WHEN** a infraestrutura é aplicada com dois alvos `dns`/`http`
+- **THEN** existem quatro alarmes de alvo (falha e latência para cada um) e um alarme de erro da Lambda, todos notificando o tópico SNS
+
+#### Scenario: Execução agendada
+- **WHEN** a infraestrutura é aplicada com o agendamento padrão
+- **THEN** existe uma regra do EventBridge com `rate(5 minutes)` cujo alvo é a Lambda
+
+#### Scenario: Alarme próprio do alvo TCP
+- **WHEN** a infraestrutura é aplicada com um alvo `tcp` com `connect_threshold_ms` igual a 200
+- **THEN** existe o alarme `<prefixo>-<alvo>-tcp-connect-slow` sobre `TcpConnectTime` com limiar 200 e não existe alarme de `CheckLatency` para esse alvo
