@@ -1,0 +1,20 @@
+name: Sugestão
+description: Nova checagem, métrica, alarme ou melhoria
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problema
+    attributes:
+      label: Problema
+      description: Que situação de monitoramento não é coberta hoje?
+    validations:
+      required: true
+  - type: textarea
+    id: proposta
+    attributes:
+      label: Proposta
+      description: Como deveria funcionar (métricas, alarmes, custo esperado).
+  - type: textarea
+    id: alternativas
+    attributes:
+      label: Alternativas consideradas
