@@ -14,7 +14,15 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from netdiag_monitor.adapters import Clock, HttpGet, Resolver, http_get, system_resolve
+from netdiag_monitor.adapters import (
+    Clock,
+    HttpGet,
+    Resolver,
+    TcpConnect,
+    http_get,
+    system_resolve,
+    tcp_connect,
+)
 from netdiag_monitor.checks import run_checks
 from netdiag_monitor.config import ConfigError, load_targets
 from netdiag_monitor.logs import Writer, check_event, emit, summary_event
@@ -27,6 +35,7 @@ def run(
     cloudwatch: MetricsClient,
     resolver: Resolver = system_resolve,
     http_get: HttpGet = http_get,
+    tcp_connect: TcpConnect = tcp_connect,
     clock: Clock = time.perf_counter,
     write: Writer = print,
 ) -> dict[str, Any]:
@@ -41,7 +50,9 @@ def run(
         raise
 
     start = clock()
-    results = run_checks(targets, resolver=resolver, http_get=http_get, clock=clock)
+    results = run_checks(
+        targets, resolver=resolver, http_get=http_get, tcp_connect=tcp_connect, clock=clock
+    )
     duration_ms = (clock() - start) * 1000
 
     for result in results:

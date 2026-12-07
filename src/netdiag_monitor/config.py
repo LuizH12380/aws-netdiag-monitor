@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_TIMEOUT = 3.0
-SUPPORTED_TYPES = ("dns", "http")
+SUPPORTED_TYPES = ("dns", "http", "tcp")
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
@@ -28,6 +28,7 @@ class Target:
     url: str | None = None
     timeout: float = DEFAULT_TIMEOUT
     expected_status: int | None = None
+    port: int | None = None
 
 
 def load_targets(raw: str | list[Any]) -> list[Target]:
@@ -64,18 +65,22 @@ def _parse_target(index: int, item: Any) -> Target:
     kind = item.get("type")
     if kind not in SUPPORTED_TYPES:
         raise ConfigError(
-            f"alvo {name!r}: tipo {kind!r} não suportado (use {' ou '.join(SUPPORTED_TYPES)})"
+            f"alvo {name!r}: tipo {kind!r} não suportado (use {', '.join(SUPPORTED_TYPES)})"
         )
 
     timeout = item.get("timeout", DEFAULT_TIMEOUT)
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
         raise ConfigError(f"alvo {name!r}: 'timeout' deve ser um número positivo")
 
-    if kind == "dns":
+    if kind in ("dns", "tcp"):
         host = item.get("host")
         if not isinstance(host, str) or not host:
-            raise ConfigError(f"alvo {name!r}: alvos dns exigem 'host'")
-        return Target(name=name, type=kind, host=host, timeout=float(timeout))
+            raise ConfigError(f"alvo {name!r}: alvos {kind} exigem 'host'")
+        if kind == "dns":
+            return Target(name=name, type=kind, host=host, timeout=float(timeout))
+        return Target(
+            name=name, type=kind, host=host, port=_parse_port(name, item), timeout=float(timeout)
+        )
 
     url = item.get("url")
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
@@ -88,3 +93,13 @@ def _parse_target(index: int, item: Any) -> Target:
     ):
         raise ConfigError(f"alvo {name!r}: 'expected_status' deve ser um status HTTP (100-599)")
     return Target(name=name, type=kind, url=url, timeout=float(timeout), expected_status=expected)
+
+
+def _parse_port(name: str, item: dict[str, Any]) -> int:
+    port = item.get("port")
+    # O jsonencode do Terraform pode serializar number como float (443.0): aceita se for inteiro.
+    if isinstance(port, float) and port.is_integer():
+        port = int(port)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ConfigError(f"alvo {name!r}: alvos tcp exigem 'port' inteiro entre 1 e 65535")
+    return port

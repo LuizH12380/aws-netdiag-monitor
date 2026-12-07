@@ -9,6 +9,7 @@ from __future__ import annotations
 import concurrent.futures
 import ipaddress
 import socket
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -27,6 +28,7 @@ class HttpResponse:
 # Assinaturas das dependências injetáveis em netdiag_monitor.checks
 Resolver = Callable[[str, float], Sequence[str]]
 HttpGet = Callable[[str, float], HttpResponse]
+TcpConnect = Callable[[str, int, float], None]
 Clock = Callable[[], float]
 
 
@@ -86,3 +88,35 @@ def http_get(url: str, timeout: float) -> HttpResponse:
         if isinstance(reason, OSError):
             raise reason from exc
         raise OSError(str(reason)) from exc
+
+
+def tcp_connect(
+    host: str,
+    port: int,
+    timeout: float,
+    *,
+    resolver: Resolver = system_resolve,
+    connect: Callable[..., socket.socket] = socket.create_connection,
+    clock: Clock = time.monotonic,
+) -> None:
+    """Abre e fecha uma conexão TCP com ``host:port`` sem enviar dados.
+
+    ``timeout`` é o limite **total** (resolução + tentativas): cada endereço resolvido é
+    tentado em ordem com o tempo que sobrou. Sem tempo restante levanta ``TimeoutError``;
+    se todos os endereços falharem, levanta o erro da última tentativa (``OSError``).
+    """
+    deadline = clock() + timeout
+    addresses = resolver(host, timeout)
+    last_error: OSError = OSError(f"nenhum endereço para {host}")
+    for address in addresses:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError(f"conexão TCP excedeu {timeout:g}s")
+        try:
+            sock = connect((address, port), timeout=remaining)
+        except OSError as exc:
+            last_error = exc
+            continue
+        sock.close()
+        return None
+    raise last_error
