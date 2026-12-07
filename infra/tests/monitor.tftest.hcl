@@ -319,7 +319,7 @@ run "burn_rate_multi_janela" {
   assert {
     condition = alltrue([
       for a in concat(values(aws_cloudwatch_metric_alarm.slo_burn_long), values(aws_cloudwatch_metric_alarm.slo_burn_short)) :
-      length(a.alarm_actions) == 0 && length(a.ok_actions) == 0
+      try(length(a.alarm_actions), 0) == 0 && try(length(a.ok_actions), 0) == 0
     ])
     error_message = "Só o alarme composto notifica; as janelas isoladas não."
   }

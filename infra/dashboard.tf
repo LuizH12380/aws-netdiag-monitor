@@ -1,7 +1,35 @@
 locals {
-  target_names = [for t in var.targets : t.name]
+  target_names     = [for t in var.targets : t.name]
+  tcp_target_names = [for t in var.targets : t.name if t.type == "tcp"]
 
-  dashboard_widgets = [
+  # Burn rate na janela longa: uma expressão por alvo sobre Average(CheckSuccess) oculto.
+  burn_rate_metrics = flatten([
+    for i, name in local.target_names : [
+      [local.namespace, "CheckSuccess", "Target", name, { id = "s${i}", visible = false, stat = "Average" }],
+      [{ expression = "(1 - s${i}) * 100 / (100 - ${var.slo_target_percent})", label = name, id = "b${i}" }],
+    ]
+  ])
+
+  tcp_widgets = length(local.tcp_target_names) == 0 ? [] : [
+    {
+      type = "metric", x = 0, y = 21, width = 24, height = 6
+      properties = {
+        title  = "Tempo de conexão TCP por alvo (ms)"
+        view   = "timeSeries"
+        region = var.aws_region
+        stat   = "Average"
+        period = local.period
+        annotations = {
+          horizontal = [{ label = "limiar padrão", value = var.default_tcp_connect_threshold_ms }]
+        }
+        metrics = [
+          for name in local.tcp_target_names : [local.namespace, "TcpConnectTime", "Target", name]
+        ]
+      }
+    },
+  ]
+
+  dashboard_widgets = concat([
     {
       type = "text", x = 0, y = 0, width = 24, height = 3
       properties = {
@@ -9,6 +37,7 @@ locals {
           "## ${local.prefix} — monitor de rede",
           "**SLO:** ${var.slo_target_percent}% das checagens de cada alvo bem-sucedidas em 30 dias (SLI = média de `CheckSuccess`).",
           "Checagem a cada ${var.check_interval_minutes} min; alarme de falha após ${var.failure_evaluation_periods} falhas seguidas.",
+          "**Burn rate** = (1 − SLI) / (1 − SLO); alarme rápido quando ≥ ${var.burn_rate_threshold} em ${var.burn_rate_long_window_minutes} min **e** em ${var.burn_rate_short_window_minutes} min.",
         ])
       }
     },
@@ -71,17 +100,35 @@ locals {
       }
     },
     {
-      type = "alarm", x = 0, y = 15, width = 24, height = 4
+      type = "metric", x = 0, y = 15, width = 24, height = 6
+      properties = {
+        title  = "Burn rate do orçamento de erro (janela de ${var.burn_rate_long_window_minutes} min)"
+        view   = "timeSeries"
+        region = var.aws_region
+        period = var.burn_rate_long_window_minutes * 60
+        annotations = {
+          horizontal = [
+            { label = "alarme rápido", value = var.burn_rate_threshold },
+            { label = "consumo exato em 30 dias", value = 1 },
+          ]
+        }
+        metrics = local.burn_rate_metrics
+      }
+    },
+    {
+      type = "alarm", x = 0, y = 27, width = 24, height = 4
       properties = {
         title = "Alarmes"
         alarms = concat(
           [for a in aws_cloudwatch_metric_alarm.target_failing : a.arn],
           [for a in aws_cloudwatch_metric_alarm.target_latency : a.arn],
+          [for a in aws_cloudwatch_metric_alarm.target_tcp_connect : a.arn],
+          [for a in aws_cloudwatch_composite_alarm.slo_fast_burn : a.arn],
           [aws_cloudwatch_metric_alarm.lambda_errors.arn],
         )
       }
     },
-  ]
+  ], local.tcp_widgets)
 }
 
 resource "aws_cloudwatch_dashboard" "monitor" {
