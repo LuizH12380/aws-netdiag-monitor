@@ -21,7 +21,7 @@ A fatia mínima oferece dois tipos de alvo:
 
 Latência "de rede" passa a ser medida na camada de aplicação (tempo de resolução DNS e tempo de
 resposta HTTP). Uma checagem **TCP connect** (porta arbitrária, como o fallback do `netdiag-cli`)
-fica no roadmap.
+foi adicionada depois ([ADR 0006](0006-tcp-e-burn-rate.md)).
 
 ## Alternativas consideradas
 
