@@ -2,6 +2,13 @@
 # Rode com: terraform -chdir=infra test
 
 mock_provider "aws" {
+  alias = "alarms"
+  mock_resource "aws_cloudwatch_metric_alarm" {
+    defaults = { arn = "arn:aws:cloudwatch:us-east-1:000000000000:alarm:mock" }
+  }
+}
+
+mock_provider "aws" {
   mock_resource "aws_cloudwatch_log_group" {
     defaults = { arn = "arn:aws:logs:us-east-1:000000000000:log-group:/aws/lambda/netdiag-monitor-dev" }
   }
