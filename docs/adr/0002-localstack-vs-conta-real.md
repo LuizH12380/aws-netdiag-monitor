@@ -34,8 +34,11 @@ Lambda, leitura das métricas) e ficar pronta para ser publicada numa conta real
 ## Consequências
 
 - O ciclo completo (apply → invoke → métricas → alarmes → destroy) roda em ~1–2 min sem custo.
-- A LocalStack **não avalia** alarmes do CloudWatch como a AWS faz em todos os casos nem envia
-  e-mails do SNS; os testes de integração verificam que os alarmes **existem e estão bem
-  configurados**, não o disparo real da notificação.
+- A LocalStack avalia alarmes simples do CloudWatch, mas não envia e-mails do SNS nem aplica
+  políticas IAM por padrão; os testes de integração verificam que os alarmes **existem e estão
+  bem configurados**, não a entrega real da notificação nem o efeito do IAM.
+- Bug contornado: na 4.9, alarmes criados com tags quebram o `DescribeAlarms` no protocolo JSON
+  do provider AWS v6 (`KeyError: 'Tags'`). Os alarmes usam um provider dedicado que omite as
+  tags padrão **apenas** com `use_localstack = true`.
 - Diferenças de comportamento entre LocalStack e AWS são possíveis; a seção "Publicar numa
   conta real" do README lista o roteiro para validar na AWS se um dia houver conta.

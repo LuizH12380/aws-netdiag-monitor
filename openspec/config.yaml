@@ -6,8 +6,8 @@ context: |
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
   Projeto: aws-netdiag-monitor, monitor de rede serverless (portfólio).
-  Stack: AWS Lambda em Python 3.13 (só stdlib + boto3 do runtime), EventBridge
-  Scheduler (regra agendada), CloudWatch (métricas customizadas via PutMetricData,
+  Stack: AWS Lambda em Python 3.13 (só stdlib + boto3 do runtime), regra
+  agendada do EventBridge, CloudWatch (métricas customizadas via PutMetricData,
   logs JSON, alarmes, dashboard) e SNS; infraestrutura em Terraform 1.17 (provider
   hashicorp/aws ~> 6.0, hashicorp/archive).
   Ambiente: nenhuma conta AWS real; tudo roda contra LocalStack 4.9
