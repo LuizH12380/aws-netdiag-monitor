@@ -1,0 +1,38 @@
+output "function_name" {
+  description = "Nome da Lambda do monitor."
+  value       = aws_lambda_function.monitor.function_name
+}
+
+output "log_group_name" {
+  description = "Grupo de logs JSON da Lambda."
+  value       = aws_cloudwatch_log_group.lambda.name
+}
+
+output "schedule_rule_name" {
+  description = "Regra agendada do EventBridge."
+  value       = aws_cloudwatch_event_rule.schedule.name
+}
+
+output "sns_topic_arn" {
+  description = "Tópico SNS que recebe os alarmes."
+  value       = aws_sns_topic.alerts.arn
+}
+
+output "dashboard_name" {
+  description = "Dashboard do CloudWatch."
+  value       = aws_cloudwatch_dashboard.monitor.dashboard_name
+}
+
+output "metric_namespace" {
+  description = "Namespace das métricas customizadas."
+  value       = local.namespace
+}
+
+output "alarm_names" {
+  description = "Todos os alarmes criados."
+  value = concat(
+    [for a in aws_cloudwatch_metric_alarm.target_failing : a.alarm_name],
+    [for a in aws_cloudwatch_metric_alarm.target_latency : a.alarm_name],
+    [aws_cloudwatch_metric_alarm.lambda_errors.alarm_name],
+  )
+}
