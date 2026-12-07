@@ -4,8 +4,13 @@ métricas, logs, alarmes, dashboard e agendamento → terraform destroy.
 Requisitos: LocalStack 4.9 com acesso ao socket do Docker e ``terraform`` no PATH.
 Rode com ``LOCALSTACK_ENDPOINT=http://localhost:4566 uv run pytest -m integration``.
 
-Nenhum alvo usa a internet: ``localhost`` (DNS via /etc/hosts do container da Lambda) e
-``192.0.2.1`` (TEST-NET-1, não roteável) para provocar uma falha determinística.
+Nenhum alvo usa a internet: ``localhost`` (DNS via /etc/hosts do container da Lambda),
+``localhost.localstack.cloud:4566`` (a própria LocalStack, resolvida pelo DNS que ela injeta no
+container da Lambda) e ``192.0.2.1`` (TEST-NET-1, não roteável) para provocar falhas
+determinísticas.
+
+A regra agendada fica ligada durante o teste; as asserções de métricas toleram uma execução
+agendada extra (mesmos valores) para não ficarem instáveis.
 """
 
 from __future__ import annotations
@@ -33,7 +38,16 @@ PREFIX = f"netdiag-monitor-{ENV}"
 TARGETS = [
     {"name": "local-dns", "type": "dns", "host": "localhost", "timeout": 2},
     {"name": "blackhole-http", "type": "http", "url": "http://192.0.2.1/", "timeout": 1},
+    {
+        "name": "localstack-tcp",
+        "type": "tcp",
+        "host": "localhost.localstack.cloud",
+        "port": 4566,
+        "timeout": 2,
+    },
+    {"name": "blackhole-tcp", "type": "tcp", "host": "192.0.2.1", "port": 443, "timeout": 1},
 ]
+NAMES = [t["name"] for t in TARGETS]
 
 
 def _terraform(*args: str, state: Path) -> str:
@@ -74,8 +88,9 @@ def stack(tmp_path_factory):
         f"-var=targets={json.dumps(TARGETS)}",
     ]
     _terraform("init", "-input=false", state=state)
-    _terraform("apply", "-auto-approve", "-input=false", *tf_vars, state=state)
     try:
+        # dentro do try: um apply que falha no meio também é desfeito
+        _terraform("apply", "-auto-approve", "-input=false", *tf_vars, state=state)
         outputs = json.loads(_terraform("output", "-json", state=state))
         yield {key: value["value"] for key, value in outputs.items()}
     finally:
@@ -96,12 +111,15 @@ def invocation(stack):
 def test_lambda_checa_alvos_e_devolve_resumo(invocation):
     payload = invocation["payload"]
 
-    assert payload["total"] == 2
-    assert payload["failed"] == 1
-    assert payload["failed_targets"] == ["blackhole-http"]
+    assert payload["total"] == 4
+    assert payload["failed"] == 2
+    assert payload["failed_targets"] == ["blackhole-http", "blackhole-tcp"]
     by_name = {r["target"]: r for r in payload["results"]}
     assert by_name["local-dns"]["ok"] is True
     assert by_name["local-dns"]["latency_ms"] >= 0
+    assert by_name["localstack-tcp"]["ok"] is True, by_name["localstack-tcp"]
+    assert by_name["localstack-tcp"]["port"] == 4566
+    assert by_name["blackhole-tcp"]["ok"] is False
 
 
 def _stat(cloudwatch, metric, statistic, started, dims):
@@ -128,11 +146,16 @@ def test_metricas_publicadas_no_cloudwatch(invocation):
     def target(name):
         return [{"Name": "Target", "Value": name}]
 
-    assert _stat(cw, "CheckSuccess", "Maximum", started, target("local-dns")) == [1.0]
-    assert _stat(cw, "CheckSuccess", "Maximum", started, target("blackhole-http")) == [0.0]
-    assert len(_stat(cw, "CheckLatency", "Average", started, target("local-dns"))) == 1
+    # set(): uma execução agendada no meio do teste gera outro ponto com o mesmo valor.
+    assert set(_stat(cw, "CheckSuccess", "Maximum", started, target("local-dns"))) == {1.0}
+    assert set(_stat(cw, "CheckSuccess", "Maximum", started, target("blackhole-http"))) == {0.0}
+    assert set(_stat(cw, "CheckSuccess", "Maximum", started, target("localstack-tcp"))) == {1.0}
+    assert set(_stat(cw, "CheckSuccess", "Maximum", started, target("blackhole-tcp"))) == {0.0}
+    assert _stat(cw, "CheckLatency", "Average", started, target("local-dns"))
     assert _stat(cw, "CheckLatency", "Average", started, target("blackhole-http")) == []
-    assert _stat(cw, "FailedTargets", "Maximum", started, []) == [1.0]
+    assert _stat(cw, "TcpConnectTime", "Average", started, target("localstack-tcp"))
+    assert _stat(cw, "CheckLatency", "Average", started, target("localstack-tcp")) == []
+    assert set(_stat(cw, "FailedTargets", "Maximum", started, [])) == {2.0}
 
 
 def test_logs_json_no_cloudwatch_logs(stack, invocation):
@@ -152,29 +175,62 @@ def test_logs_json_no_cloudwatch_logs(stack, invocation):
         time.sleep(2)
 
     summary = next(e for e in events if e.get("event") == "summary")
-    assert summary["failed_targets"] == ["blackhole-http"]
+    assert summary["failed_targets"] == ["blackhole-http", "blackhole-tcp"]
     checks = [e for e in events if e.get("event") == "check"]
-    assert {c["target"] for c in checks} == {"local-dns", "blackhole-http"}
+    assert {c["target"] for c in checks} == set(NAMES)
 
 
 def test_alarmes_criados_e_ligados_ao_sns(stack):
     alarms = _client("cloudwatch").describe_alarms(AlarmNamePrefix=PREFIX)["MetricAlarms"]
     by_name = {a["AlarmName"]: a for a in alarms}
 
+    burn_windows = {f"{PREFIX}-{n}-burn-rate-{w}m" for n in NAMES for w in (60, 5)}
     assert set(by_name) == set(stack["alarm_names"])
     assert set(by_name) == {
-        f"{PREFIX}-local-dns-failing",
-        f"{PREFIX}-blackhole-http-failing",
+        *(f"{PREFIX}-{n}-failing" for n in NAMES),
         f"{PREFIX}-local-dns-latency-high",
         f"{PREFIX}-blackhole-http-latency-high",
+        f"{PREFIX}-localstack-tcp-tcp-connect-slow",
+        f"{PREFIX}-blackhole-tcp-tcp-connect-slow",
         f"{PREFIX}-lambda-errors",
+        *burn_windows,
     }
-    for alarm in alarms:
-        assert alarm["AlarmActions"] == [stack["sns_topic_arn"]]
+    for name, alarm in by_name.items():
+        expected_actions = [] if name in burn_windows else [stack["sns_topic_arn"]]
+        assert alarm["AlarmActions"] == expected_actions, name
     failing = by_name[f"{PREFIX}-blackhole-http-failing"]
     assert failing["MetricName"] == "CheckSuccess"
     assert failing["EvaluationPeriods"] == 3
     assert failing["TreatMissingData"] == "breaching"
+    tcp = by_name[f"{PREFIX}-blackhole-tcp-tcp-connect-slow"]
+    assert tcp["MetricName"] == "TcpConnectTime"
+    assert tcp["Threshold"] == 300
+
+
+def test_alarmes_de_burn_rate_multi_janela(stack):
+    cw = _client("cloudwatch")
+    long_name = f"{PREFIX}-local-dns-burn-rate-60m"
+    short_name = f"{PREFIX}-local-dns-burn-rate-5m"
+    windows = {
+        a["AlarmName"]: a
+        for a in cw.describe_alarms(AlarmNames=[long_name, short_name])["MetricAlarms"]
+    }
+    for name, period in ((long_name, 3600), (short_name, 300)):
+        queries = {q["Id"]: q for q in windows[name]["Metrics"]}
+        assert queries["success"]["MetricStat"]["Period"] == period
+        assert queries["success"]["MetricStat"]["Metric"]["MetricName"] == "CheckSuccess"
+        assert queries["burn_rate"]["Expression"] == "(1 - success) * 100 / (100 - 99)"
+        assert windows[name]["Threshold"] == 14.4
+
+    composites = cw.describe_alarms(AlarmNamePrefix=PREFIX, AlarmTypes=["CompositeAlarm"])[
+        "CompositeAlarms"
+    ]
+    by_name = {a["AlarmName"]: a for a in composites}
+    assert set(by_name) == set(stack["composite_alarm_names"])
+    assert set(by_name) == {f"{PREFIX}-{n}-slo-fast-burn" for n in NAMES}
+    composite = by_name[f"{PREFIX}-local-dns-slo-fast-burn"]
+    assert composite["AlarmRule"] == f'ALARM("{long_name}") AND ALARM("{short_name}")'
+    assert composite["AlarmActions"] == [stack["sns_topic_arn"]]
 
 
 def test_sns_dashboard_e_agendamento(stack):
@@ -184,7 +240,7 @@ def test_sns_dashboard_e_agendamento(stack):
     body = json.loads(
         _client("cloudwatch").get_dashboard(DashboardName=stack["dashboard_name"])["DashboardBody"]
     )
-    assert len(body["widgets"]) == 6
+    assert len(body["widgets"]) == 8  # inclui burn rate e tempo de conexão TCP
 
     events = _client("events")
     rule = events.describe_rule(Name=stack["schedule_rule_name"])
