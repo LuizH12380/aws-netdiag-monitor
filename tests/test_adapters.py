@@ -1,5 +1,6 @@
 """Adaptadores reais testados só com recursos locais (loopback), sem rede externa."""
 
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -46,6 +47,25 @@ def test_http_get_devolve_status_de_erro_sem_levantar(local_server):
     assert http_get(f"{local_server}/falha", 2.0) == HttpResponse(status=503)
 
 
-def test_http_get_conexao_recusada_levanta_oserror():
+@pytest.fixture
+def closed_port():
+    """Porta de loopback reservada (bind) mas sem listen: conexão recusada determinística,
+    sem depender de nenhuma porta "conhecida" estar livre na máquina."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    yield sock.getsockname()[1]
+    sock.close()
+
+
+@pytest.fixture
+def open_port():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    yield sock.getsockname()[1]
+    sock.close()
+
+
+def test_http_get_conexao_recusada_levanta_oserror(closed_port):
     with pytest.raises(OSError):
-        http_get("http://127.0.0.1:9/", 1.0)
+        http_get(f"http://127.0.0.1:{closed_port}/", 1.0)
