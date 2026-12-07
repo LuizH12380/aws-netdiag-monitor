@@ -30,6 +30,23 @@ def test_um_sucesso_e_uma_falha():
     assert all(d["Timestamp"] == NOW for d in data)
 
 
+def test_alvo_tcp_publica_tcp_connect_time_e_nao_check_latency():
+    tcp_ok = CheckResult(target="example-tcp", type="tcp", ok=True, latency_ms=15.0)
+    tcp_fail = CheckResult(target="db-tcp", type="tcp", ok=False, error="timeout")
+
+    data = build_metric_data([tcp_ok, tcp_fail], timestamp=NOW)
+
+    by_target = {}
+    for point in data:
+        target = point["Dimensions"][0]["Value"] if point["Dimensions"] else None
+        by_target.setdefault(target, {})[point["MetricName"]] = point
+    assert set(by_target["example-tcp"]) == {"CheckSuccess", "TcpConnectTime"}
+    assert by_target["example-tcp"]["TcpConnectTime"]["Value"] == 15.0
+    assert by_target["example-tcp"]["TcpConnectTime"]["Unit"] == "Milliseconds"
+    assert set(by_target["db-tcp"]) == {"CheckSuccess"}
+    assert by_target[None]["FailedTargets"]["Value"] == 1
+
+
 def test_namespace_padrao():
     assert NAMESPACE == "NetDiagMonitor"
 

@@ -3,11 +3,12 @@ import socket
 import pytest
 
 from netdiag_monitor.adapters import HttpResponse
-from netdiag_monitor.checks import CheckResult, check_dns, check_http, run_checks
+from netdiag_monitor.checks import CheckResult, check_dns, check_http, check_tcp, run_checks
 from netdiag_monitor.config import Target
 
 DNS = Target(name="example-dns", type="dns", host="example.com", timeout=2)
 HTTP = Target(name="example-http", type="http", url="https://example.com/", timeout=3)
+TCP = Target(name="example-tcp", type="tcp", host="example.com", port=443, timeout=2)
 
 
 def fake_clock(*readings):
@@ -129,7 +130,77 @@ def test_http_erro_de_conexao_e_falha():
     assert "Connection refused" in result.error
 
 
+# ---------- TCP ----------
+
+
+def test_tcp_porta_aberta_mede_tempo_de_conexao():
+    calls = []
+
+    def tcp_connect(host, port, timeout):
+        calls.append((host, port, timeout))
+
+    result = check_tcp(TCP, tcp_connect=tcp_connect, clock=fake_clock(2.0, 2.015))
+
+    assert calls == [("example.com", 443, 2)]
+    assert result == CheckResult(
+        target="example-tcp",
+        type="tcp",
+        ok=True,
+        latency_ms=pytest.approx(15.0),
+        detail={"port": 443},
+    )
+
+
+def test_tcp_conexao_recusada_e_falha():
+    def tcp_connect(host, port, timeout):
+        raise ConnectionRefusedError(111, "Connection refused")
+
+    result = check_tcp(TCP, tcp_connect=tcp_connect, clock=fake_clock(0.0, 0.001))
+
+    assert result.ok is False
+    assert result.latency_ms is None
+    assert "Connection refused" in result.error
+    assert result.detail == {"port": 443}
+
+
+def test_tcp_timeout_e_falha():
+    def tcp_connect(host, port, timeout):
+        raise TimeoutError("timed out")
+
+    result = check_tcp(TCP, tcp_connect=tcp_connect, clock=fake_clock(0.0, 2.0))
+
+    assert result.ok is False
+    assert result.error == "timeout após 2s"
+
+
+def test_tcp_erro_de_resolucao_e_falha():
+    def tcp_connect(host, port, timeout):
+        raise socket.gaierror(-2, "Name or service not known")
+
+    result = check_tcp(TCP, tcp_connect=tcp_connect, clock=fake_clock(0.0, 0.1))
+
+    assert result.ok is False
+    assert "Name or service not known" in result.error
+
+
 # ---------- run_checks ----------
+
+
+def test_run_checks_despacha_cada_tipo_para_sua_checagem():
+    results = run_checks(
+        [DNS, HTTP, TCP],
+        resolver=lambda h, t: ["192.0.2.10"],
+        http_get=lambda u, t: HttpResponse(status=200),
+        tcp_connect=lambda h, p, t: None,
+        clock=fake_clock(0.0, 0.01, 1.0, 1.02, 2.0, 2.03),
+    )
+
+    assert [(r.target, r.type, r.ok) for r in results] == [
+        ("example-dns", "dns", True),
+        ("example-http", "http", True),
+        ("example-tcp", "tcp", True),
+    ]
+    assert results[2].latency_ms == pytest.approx(30.0)
 
 
 def test_run_checks_isola_excecao_inesperada():
