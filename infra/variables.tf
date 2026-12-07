@@ -35,9 +35,11 @@ variable "localstack_endpoint" {
 
 variable "targets" {
   description = <<-EOT
-    Alvos monitorados. type = "dns" (exige host) ou "http" (exige url). timeout em segundos;
-    expected_status opcional (padrão: qualquer status < 400); latency_threshold_ms opcional
-    sobrescreve default_latency_threshold_ms no alarme de latência do alvo.
+    Alvos monitorados. type = "dns" (exige host), "http" (exige url) ou "tcp" (exige host e
+    port). timeout em segundos; expected_status opcional (padrão: qualquer status < 400);
+    latency_threshold_ms opcional sobrescreve default_latency_threshold_ms no alarme de
+    latência (dns/http); connect_threshold_ms opcional sobrescreve
+    default_tcp_connect_threshold_ms no alarme de conexão lenta (tcp).
   EOT
   type = list(object({
     name                 = string
@@ -46,7 +48,9 @@ variable "targets" {
     url                  = optional(string)
     timeout              = optional(number, 3)
     expected_status      = optional(number)
+    port                 = optional(number)
     latency_threshold_ms = optional(number)
+    connect_threshold_ms = optional(number)
   }))
   default = [
     { name = "example-com-dns", type = "dns", host = "example.com" },
@@ -61,9 +65,17 @@ variable "targets" {
   validation {
     condition = alltrue([
       for t in var.targets :
-      (t.type == "dns" && t.host != null) || (t.type == "http" && t.url != null)
+      (t.type == "dns" && t.host != null) || (t.type == "http" && t.url != null) ||
+      (t.type == "tcp" && t.host != null && t.port != null)
     ])
-    error_message = "Cada alvo deve ser type = \"dns\" com host ou type = \"http\" com url (ICMP não é suportado na Lambda, ver ADR 0003)."
+    error_message = "Cada alvo deve ser type = \"dns\" com host, \"http\" com url ou \"tcp\" com host e port (ICMP não é suportado na Lambda, ver ADR 0003)."
+  }
+
+  validation {
+    condition = alltrue([
+      for t in var.targets : t.port == null || (floor(coalesce(t.port, 0)) == t.port && coalesce(t.port, 0) >= 1 && coalesce(t.port, 0) <= 65535)
+    ])
+    error_message = "port deve ser um inteiro entre 1 e 65535."
   }
 
   validation {
@@ -101,6 +113,12 @@ variable "default_latency_threshold_ms" {
   default     = 1000
 }
 
+variable "default_tcp_connect_threshold_ms" {
+  description = "Limiar padrão (média, em ms) do alarme de conexão TCP lenta."
+  type        = number
+  default     = 300
+}
+
 variable "alarm_email" {
   description = "E-mail que assina o tópico SNS de alertas (vazio = sem assinatura)."
   type        = string
@@ -120,7 +138,55 @@ variable "lambda_timeout_seconds" {
 }
 
 variable "slo_target_percent" {
-  description = "Objetivo de disponibilidade por alvo (exibido no dashboard)."
+  description = "Objetivo de disponibilidade por alvo (dashboard e alarmes de burn rate)."
   type        = number
   default     = 99
+
+  validation {
+    condition     = var.slo_target_percent > 0 && var.slo_target_percent < 100
+    error_message = "O SLO deve estar entre 0 e 100 (exclusivo): com 100% não há orçamento de erro."
+  }
+}
+
+variable "burn_rate_alarm_enabled" {
+  description = "Cria os alarmes de burn rate (multi-janela) do SLO por alvo."
+  type        = bool
+  default     = true
+}
+
+variable "burn_rate_threshold" {
+  description = "Burn rate que dispara o alarme rápido (14.4 = 2% do orçamento de 30 dias em 1 h)."
+  type        = number
+  default     = 14.4
+
+  validation {
+    condition     = var.burn_rate_threshold > 0 && var.burn_rate_threshold * (100 - var.slo_target_percent) <= 100
+    error_message = "burn_rate_threshold × (1 − SLO) deve ficar entre 0 e 1; acima disso o alarme é inalcançável."
+  }
+}
+
+variable "burn_rate_long_window_minutes" {
+  description = "Janela longa do burn rate (relevância do consumo)."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.burn_rate_long_window_minutes >= 1 && floor(var.burn_rate_long_window_minutes) == var.burn_rate_long_window_minutes
+    error_message = "Use um número inteiro de minutos."
+  }
+}
+
+variable "burn_rate_short_window_minutes" {
+  description = "Janela curta do burn rate (o consumo ainda está acontecendo)."
+  type        = number
+  default     = 5
+
+  validation {
+    condition = (
+      floor(var.burn_rate_short_window_minutes) == var.burn_rate_short_window_minutes &&
+      var.burn_rate_short_window_minutes < var.burn_rate_long_window_minutes &&
+      var.burn_rate_short_window_minutes >= var.check_interval_minutes
+    )
+    error_message = "A janela curta deve ser inteira, menor que a longa e não menor que check_interval_minutes."
+  }
 }

@@ -10,11 +10,17 @@ locals {
   }
 
   targets_by_name = { for t in var.targets : t.name => t }
+  tcp_targets     = { for k, t in local.targets_by_name : k => t if t.type == "tcp" }
+  non_tcp_targets = { for k, t in local.targets_by_name : k => t if t.type != "tcp" }
+  burn_targets    = var.burn_rate_alarm_enabled ? local.targets_by_name : {}
+
+  # Atributos que só o Terraform usa (alarmes) e não vão para a Lambda.
+  terraform_only_attrs = ["latency_threshold_ms", "connect_threshold_ms"]
 
   # Remove atributos nulos: a Lambda aplica os próprios padrões.
   targets_json = jsonencode([
     for t in var.targets : {
-      for k, v in t : k => v if v != null && k != "latency_threshold_ms"
+      for k, v in t : k => v if v != null && !contains(local.terraform_only_attrs, k)
     }
   ])
 }
@@ -79,7 +85,7 @@ resource "aws_iam_role_policy" "lambda" {
 
 resource "aws_lambda_function" "monitor" {
   function_name    = local.prefix
-  description      = "Checa alvos DNS/HTTP e publica métricas no CloudWatch"
+  description      = "Checa alvos DNS/HTTP/TCP e publica métricas no CloudWatch"
   role             = aws_iam_role.lambda.arn
   runtime          = "python3.13"
   handler          = "netdiag_monitor.handler.lambda_handler"
