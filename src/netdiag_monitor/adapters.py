@@ -9,11 +9,13 @@ from __future__ import annotations
 import concurrent.futures
 import ipaddress
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from netdiag_monitor import __version__
 
@@ -25,10 +27,16 @@ class HttpResponse:
     status: int
 
 
+@dataclass(frozen=True)
+class TlsInfo:
+    not_after: datetime
+
+
 # Assinaturas das dependências injetáveis em netdiag_monitor.checks
 Resolver = Callable[[str, float], Sequence[str]]
 HttpGet = Callable[[str, float], HttpResponse]
 TcpConnect = Callable[[str, int, float], None]
+TlsHandshake = Callable[[str, int, float], TlsInfo]
 Clock = Callable[[], float]
 
 
@@ -106,6 +114,58 @@ def tcp_connect(
     se todos os endereços falharem, levanta o erro da última tentativa (``OSError``).
     """
     deadline = clock() + timeout
+    _open_tcp(host, port, timeout, deadline, resolver, connect, clock).close()
+
+
+def tls_handshake(
+    host: str,
+    port: int,
+    timeout: float,
+    *,
+    context: ssl.SSLContext | None = None,
+    resolver: Resolver = system_resolve,
+    connect: Callable[..., socket.socket] = socket.create_connection,
+    clock: Clock = time.monotonic,
+) -> TlsInfo:
+    """Conecta em ``host:port``, faz o handshake TLS e devolve o vencimento do certificado.
+
+    O contexto padrão verifica a cadeia (CAs do sistema) e o nome (SNI = ``host``); falhas
+    levantam ``ssl.SSLCertVerificationError`` (um ``OSError``). ``timeout`` é total, como em
+    :func:`tcp_connect`. Nenhum dado de aplicação é enviado.
+    """
+    deadline = clock() + timeout
+    sock = _open_tcp(host, port, timeout, deadline, resolver, connect, clock)
+    try:
+        sock.settimeout(_remaining(deadline, timeout, clock))
+        ctx = context or ssl.create_default_context()
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            cert = tls.getpeercert()
+    finally:
+        sock.close()
+    if not cert or "notAfter" not in cert:
+        raise ssl.SSLError("certificado do servidor sem notAfter")
+    return TlsInfo(
+        not_after=datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notAfter"]), UTC)
+    )
+
+
+def _remaining(deadline: float, timeout: float, clock: Clock) -> float:
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise TimeoutError(f"conexão excedeu {timeout:g}s")
+    return remaining
+
+
+def _open_tcp(
+    host: str,
+    port: int,
+    timeout: float,
+    deadline: float,
+    resolver: Resolver,
+    connect: Callable[..., socket.socket],
+    clock: Clock,
+) -> socket.socket:
+    """Tenta cada endereço de ``host`` em ordem com o tempo restante até ``deadline``."""
     addresses = resolver(host, timeout)
     last_error: OSError = OSError(f"nenhum endereço para {host}")
     for address in addresses:
@@ -113,10 +173,7 @@ def tcp_connect(
         if remaining <= 0:
             raise TimeoutError(f"conexão TCP excedeu {timeout:g}s")
         try:
-            sock = connect((address, port), timeout=remaining)
+            return connect((address, port), timeout=remaining)
         except OSError as exc:
             last_error = exc
-            continue
-        sock.close()
-        return None
     raise last_error
