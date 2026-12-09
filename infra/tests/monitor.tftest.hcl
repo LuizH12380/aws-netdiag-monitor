@@ -32,6 +32,12 @@ mock_provider "aws" {
   }
 }
 
+# O tópico de tickets precisa de um ARN diferente do de alertas para os testes distinguirem.
+override_resource {
+  target = aws_sns_topic.tickets
+  values = { arn = "arn:aws:sns:us-east-1:000000000000:netdiag-monitor-dev-tickets" }
+}
+
 variables {
   targets = [
     { name = "example-dns", type = "dns", host = "example.com" },
@@ -163,8 +169,8 @@ run "dashboard_tem_metricas_dos_alvos_e_alarmes" {
   }
 
   assert {
-    condition     = length([for w in jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets : w if w.type == "alarm"][0].properties.alarms) == 7
-    error_message = "Widget de alarmes deve listar falha, latência e burn rate (composto) por alvo + erro da Lambda."
+    condition     = length([for w in jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets : w if w.type == "alarm"][0].properties.alarms) == 9
+    error_message = "Widget de alarmes deve listar falha, latência e os dois compostos de burn rate (rápido e lento) por alvo + erro da Lambda."
   }
 }
 
@@ -343,6 +349,9 @@ run "burn_rate_com_slo_e_janelas_customizados" {
     burn_rate_threshold            = 6
     burn_rate_long_window_minutes  = 360
     burn_rate_short_window_minutes = 30
+    # o par lento precisa de janelas maiores que as do rápido
+    slow_burn_long_window_minutes  = 1440
+    slow_burn_short_window_minutes = 120
   }
 
   assert {
@@ -402,5 +411,196 @@ run "burn_rate_desligado" {
       length(aws_cloudwatch_composite_alarm.slo_fast_burn) == 0
     )
     error_message = "Com burn_rate_alarm_enabled = false nenhum alarme de burn rate é criado."
+  }
+}
+
+# ------------------------------------------------------------------ alvos TLS
+
+run "alvo_tls_tem_alarme_de_vencimento_no_topico_de_tickets" {
+  command = apply
+
+  variables {
+    targets = [
+      { name = "example-dns", type = "dns", host = "example.com" },
+      { name = "example-cert", type = "tls", host = "example.com" },
+      { name = "mail-cert", type = "tls", host = "mail.example.com", port = 465, cert_expiry_threshold_days = 30 },
+    ]
+  }
+
+  assert {
+    condition     = toset(keys(aws_cloudwatch_metric_alarm.target_cert_expiry)) == toset(["example-cert", "mail-cert"])
+    error_message = "Cada alvo tls deve ter o alarme de vencimento do certificado."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].alarm_name == "netdiag-monitor-dev-example-cert-cert-expiring" &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].metric_name == "TlsCertDaysToExpiry" &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].statistic == "Minimum" &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].threshold == 14 &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["mail-cert"].threshold == 30 &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].treat_missing_data == "notBreaching" &&
+      aws_cloudwatch_metric_alarm.target_cert_expiry["example-cert"].dimensions["Target"] == "example-cert"
+    )
+    error_message = "Alarme de vencimento: Minimum(TlsCertDaysToExpiry) < limiar do alvo ou 14 dias, dado ausente não dispara."
+  }
+
+  assert {
+    condition = alltrue([
+      for a in values(aws_cloudwatch_metric_alarm.target_cert_expiry) :
+      a.alarm_actions == toset([aws_sns_topic.tickets.arn]) && a.ok_actions == toset([aws_sns_topic.tickets.arn])
+    ])
+    error_message = "Vencimento de certificado é alerta de ticket: notifica só o tópico de tickets."
+  }
+
+  assert {
+    condition     = toset(keys(aws_cloudwatch_metric_alarm.target_latency)) == toset(["example-dns", "example-cert", "mail-cert"])
+    error_message = "Alvos tls também têm o alarme de CheckLatency (conexão + handshake)."
+  }
+
+  assert {
+    condition = jsondecode(aws_lambda_function.monitor.environment[0].variables.TARGETS_JSON)[2] == {
+      name = "mail-cert", type = "tls", host = "mail.example.com", port = 465, timeout = 3
+    }
+    error_message = "TARGETS_JSON do alvo tls deve levar a porta e omitir cert_expiry_threshold_days."
+  }
+
+  assert {
+    condition = length([
+      for w in jsondecode(aws_cloudwatch_dashboard.monitor.dashboard_body).widgets : w
+      if w.type == "metric" && strcontains(w.properties.title, "certificado")
+    ]) == 1
+    error_message = "Com alvos tls, o dashboard deve ter o widget de dias até o vencimento."
+  }
+}
+
+run "alvo_tls_sem_host_e_rejeitado" {
+  command = plan
+
+  variables {
+    targets = [{ name = "t", type = "tls", url = "https://example.com/" }]
+  }
+
+  expect_failures = [var.targets]
+}
+
+# ------------------------------------------------------------------ burn rate lento (ticket)
+
+run "burn_rate_lento_notifica_o_topico_de_tickets" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for k, a in aws_cloudwatch_metric_alarm.slo_slow_burn_long :
+      a.alarm_name == "netdiag-monitor-dev-${k}-burn-rate-360m" &&
+      a.threshold == 6 && a.comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      a.treat_missing_data == "notBreaching" &&
+      [for q in a.metric_query : q.metric[0].period if q.id == "success"][0] == 21600 &&
+      [for q in a.metric_query : q.expression if q.id == "burn_rate"][0] == "(1 - success) * 100 / (100 - 99)"
+    ])
+    error_message = "Janela longa lenta: 6 h, burn rate >= 6."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, a in aws_cloudwatch_metric_alarm.slo_slow_burn_short :
+      a.alarm_name == "netdiag-monitor-dev-${k}-burn-rate-30m" && a.threshold == 6 &&
+      [for q in a.metric_query : q.metric[0].period if q.id == "success"][0] == 1800
+    ])
+    error_message = "Janela curta lenta: 30 min com limiar 6."
+  }
+
+  assert {
+    condition = alltrue([
+      for a in concat(values(aws_cloudwatch_metric_alarm.slo_slow_burn_long), values(aws_cloudwatch_metric_alarm.slo_slow_burn_short)) :
+      try(length(a.alarm_actions), 0) == 0 && try(length(a.ok_actions), 0) == 0
+    ])
+    error_message = "As janelas lentas isoladas não notificam."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_composite_alarm.slo_slow_burn["example-dns"].alarm_name == "netdiag-monitor-dev-example-dns-slo-slow-burn" &&
+      aws_cloudwatch_composite_alarm.slo_slow_burn["example-dns"].alarm_rule == "ALARM(\"netdiag-monitor-dev-example-dns-burn-rate-360m\") AND ALARM(\"netdiag-monitor-dev-example-dns-burn-rate-30m\")" &&
+      aws_cloudwatch_composite_alarm.slo_slow_burn["example-dns"].alarm_actions == toset([aws_sns_topic.tickets.arn]) &&
+      aws_cloudwatch_composite_alarm.slo_slow_burn["example-dns"].ok_actions == toset([aws_sns_topic.tickets.arn])
+    )
+    error_message = "Composto lento: ALARM(360m) AND ALARM(30m), só no tópico de tickets."
+  }
+
+  assert {
+    condition     = aws_cloudwatch_composite_alarm.slo_fast_burn["example-dns"].alarm_actions == toset([aws_sns_topic.alerts.arn])
+    error_message = "O composto rápido continua no tópico de página (alerts)."
+  }
+
+  assert {
+    condition     = aws_sns_topic.tickets.name == "netdiag-monitor-dev-tickets" && length(aws_sns_topic_subscription.ticket_email) == 0
+    error_message = "Tópico de tickets separado, sem assinatura por padrão."
+  }
+}
+
+run "assinatura_de_email_de_tickets_opcional" {
+  command = apply
+
+  variables {
+    ticket_email = "tickets@example.com"
+  }
+
+  assert {
+    condition = (
+      length(aws_sns_topic_subscription.ticket_email) == 1 &&
+      aws_sns_topic_subscription.ticket_email[0].topic_arn == aws_sns_topic.tickets.arn &&
+      aws_sns_topic_subscription.ticket_email[0].protocol == "email"
+    )
+    error_message = "Com ticket_email deve existir assinatura por e-mail no tópico de tickets."
+  }
+}
+
+run "janela_longa_lenta_nao_maior_que_a_rapida_e_rejeitada" {
+  command = plan
+
+  variables {
+    slow_burn_long_window_minutes = 60
+  }
+
+  expect_failures = [var.slow_burn_long_window_minutes]
+}
+
+run "janela_curta_lenta_invalida_e_rejeitada" {
+  command = plan
+
+  variables {
+    slow_burn_short_window_minutes = 5
+  }
+
+  expect_failures = [var.slow_burn_short_window_minutes]
+}
+
+run "burn_rate_lento_inalcancavel_e_rejeitado" {
+  command = plan
+
+  variables {
+    slow_burn_threshold = 150
+  }
+
+  expect_failures = [var.slow_burn_threshold]
+}
+
+run "burn_rate_lento_desligado" {
+  command = plan
+
+  variables {
+    slow_burn_alarm_enabled = false
+  }
+
+  assert {
+    condition = (
+      length(aws_cloudwatch_metric_alarm.slo_slow_burn_long) == 0 &&
+      length(aws_cloudwatch_metric_alarm.slo_slow_burn_short) == 0 &&
+      length(aws_cloudwatch_composite_alarm.slo_slow_burn) == 0 &&
+      length(aws_cloudwatch_composite_alarm.slo_fast_burn) == 2
+    )
+    error_message = "slow_burn_alarm_enabled = false remove só o par lento."
   }
 }
