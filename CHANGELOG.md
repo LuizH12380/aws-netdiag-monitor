@@ -7,6 +7,32 @@ usa [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
 
+## [0.3.0] - 2026-12-09
+
+### Adicionado
+
+- Novo tipo de alvo `tls` (`host`, `port` padrão 443, `timeout`): conexão TCP + handshake TLS
+  com verificação de cadeia e de nome (SNI = `host`), no mesmo timeout total. Certificado
+  inválido, vencido ou com nome errado é falha.
+- Métrica `TlsCertDaysToExpiry` (dias com fração, dimensão `Target`) para alvos `tls`, além de
+  `CheckLatency` (conexão + handshake); `days_to_expiry` e `not_after` nos logs.
+- Alarme `<prefixo>-<alvo>-cert-expiring` (`Minimum(TlsCertDaysToExpiry) < 14` dias,
+  `cert_expiry_threshold_days` por alvo ou `default_cert_expiry_threshold_days`).
+- Segundo par de burn rate (ticket): alarmes de metric math de 360 e 30 min com limiar 6 e
+  composto `<prefixo>-<alvo>-slo-slow-burn` (AND). Variáveis `slow_burn_*`, desligável.
+- Tópico SNS `<prefixo>-tickets` (assinatura opcional `ticket_email`) para os alertas de
+  ticket (burn rate lento e vencimento de certificado); output `ticket_topic_arn`.
+- Widget de dias até o vencimento no dashboard e anotação do limiar lento no de burn rate.
+- ADR 0007 e change OpenSpec `add-tls-expiry-and-slow-burn` (arquivada); `trustme` como
+  dependência de desenvolvimento (CA de teste para o servidor TLS de loopback).
+
+### Alterado
+
+- `composite_alarm_names` passa a listar os compostos rápidos e lentos.
+- O alarme `latency-high` vale também para alvos `tls`.
+- Custo estimado numa conta real sobe para ~US$ 2,30/mês com 2 alvos (ver README).
+- CI: `astral-sh/setup-uv` v7 (Dependabot).
+
 ## [0.2.0] - 2026-12-07
 
 ### Adicionado
@@ -51,6 +77,7 @@ usa [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - ADRs 0001 a 0005, change OpenSpec `add-scheduled-network-monitor` (arquivada) e README com
   SLO de exemplo e roteiro para conta real.
 
-[Não lançado]: https://github.com/LuizH12380/aws-netdiag-monitor/compare/v0.2.0...HEAD
+[Não lançado]: https://github.com/LuizH12380/aws-netdiag-monitor/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/LuizH12380/aws-netdiag-monitor/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/LuizH12380/aws-netdiag-monitor/compare/7c6a595...v0.2.0
 [0.1.0]: https://github.com/LuizH12380/aws-netdiag-monitor/commits/7c6a595
