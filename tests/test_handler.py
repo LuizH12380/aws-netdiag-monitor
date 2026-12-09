@@ -1,11 +1,12 @@
 import json
+from datetime import UTC, datetime, timedelta
 
 import boto3
 import pytest
 from moto import mock_aws
 
 from netdiag_monitor import handler
-from netdiag_monitor.adapters import HttpResponse
+from netdiag_monitor.adapters import HttpResponse, TlsInfo
 from netdiag_monitor.config import ConfigError
 
 TARGETS = json.dumps(
@@ -76,6 +77,35 @@ def test_alvo_tcp_de_ponta_a_ponta():
     assert summary["results"][0]["port"] == 443
     metrics = cloudwatch.list_metrics(Namespace="NetDiagMonitor")["Metrics"]
     assert {m["MetricName"] for m in metrics} == {"CheckSuccess", "TcpConnectTime", "FailedTargets"}
+
+
+@mock_aws
+def test_alvo_tls_de_ponta_a_ponta():
+    cloudwatch = boto3.client("cloudwatch", region_name="us-east-1")
+    calls = []
+
+    def tls_handshake(host, port, timeout):
+        calls.append((host, port, timeout))
+        return TlsInfo(not_after=datetime.now(UTC) + timedelta(days=60))
+
+    summary = handler.run(
+        {"TARGETS_JSON": json.dumps([{"name": "cert", "type": "tls", "host": "example.com"}])},
+        cloudwatch=cloudwatch,
+        tls_handshake=tls_handshake,
+        clock=ticking_clock(),
+        write=[].append,
+    )
+
+    assert calls == [("example.com", 443, 3.0)]
+    assert summary["failed"] == 0
+    assert 59.9 < summary["results"][0]["days_to_expiry"] <= 60
+    metrics = cloudwatch.list_metrics(Namespace="NetDiagMonitor")["Metrics"]
+    assert {m["MetricName"] for m in metrics} == {
+        "CheckSuccess",
+        "CheckLatency",
+        "TlsCertDaysToExpiry",
+        "FailedTargets",
+    }
 
 
 @mock_aws

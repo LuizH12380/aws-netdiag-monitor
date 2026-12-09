@@ -1,14 +1,25 @@
 import socket
+import ssl
+from datetime import UTC, datetime
 
 import pytest
 
-from netdiag_monitor.adapters import HttpResponse
-from netdiag_monitor.checks import CheckResult, check_dns, check_http, check_tcp, run_checks
+from netdiag_monitor.adapters import HttpResponse, TlsInfo
+from netdiag_monitor.checks import (
+    CheckResult,
+    check_dns,
+    check_http,
+    check_tcp,
+    check_tls,
+    run_checks,
+)
 from netdiag_monitor.config import Target
 
 DNS = Target(name="example-dns", type="dns", host="example.com", timeout=2)
 HTTP = Target(name="example-http", type="http", url="https://example.com/", timeout=3)
 TCP = Target(name="example-tcp", type="tcp", host="example.com", port=443, timeout=2)
+TLS = Target(name="example-cert", type="tls", host="example.com", port=443, timeout=3)
+NOW = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
 
 
 def fake_clock(*readings):
@@ -183,24 +194,80 @@ def test_tcp_erro_de_resolucao_e_falha():
     assert "Name or service not known" in result.error
 
 
+# ---------- TLS ----------
+
+
+def test_tls_certificado_valido_mede_handshake_e_dias_ate_o_vencimento():
+    calls = []
+
+    def tls_handshake(host, port, timeout):
+        calls.append((host, port, timeout))
+        return TlsInfo(not_after=datetime(2027, 1, 8, 12, 0, tzinfo=UTC))
+
+    result = check_tls(
+        TLS, tls_handshake=tls_handshake, clock=fake_clock(1.0, 1.04), now=lambda: NOW
+    )
+
+    assert calls == [("example.com", 443, 3)]
+    assert result == CheckResult(
+        target="example-cert",
+        type="tls",
+        ok=True,
+        latency_ms=pytest.approx(40.0),
+        detail={
+            "port": 443,
+            "days_to_expiry": 30.5,
+            "not_after": "2027-01-08T12:00:00+00:00",
+        },
+    )
+
+
+def test_tls_certificado_nao_confiavel_e_falha():
+    def tls_handshake(host, port, timeout):
+        raise ssl.SSLCertVerificationError(
+            1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed"
+        )
+
+    result = check_tls(TLS, tls_handshake=tls_handshake, clock=fake_clock(0.0, 0.01))
+
+    assert result.ok is False
+    assert result.latency_ms is None
+    assert "certificate verify failed" in result.error
+    assert result.detail == {"port": 443}
+
+
+def test_tls_timeout_e_falha():
+    def tls_handshake(host, port, timeout):
+        raise TimeoutError("timed out")
+
+    result = check_tls(TLS, tls_handshake=tls_handshake, clock=fake_clock(0.0, 3.0))
+
+    assert result.ok is False
+    assert result.error == "timeout após 3s"
+
+
 # ---------- run_checks ----------
 
 
 def test_run_checks_despacha_cada_tipo_para_sua_checagem():
     results = run_checks(
-        [DNS, HTTP, TCP],
+        [DNS, HTTP, TCP, TLS],
         resolver=lambda h, t: ["192.0.2.10"],
         http_get=lambda u, t: HttpResponse(status=200),
         tcp_connect=lambda h, p, t: None,
-        clock=fake_clock(0.0, 0.01, 1.0, 1.02, 2.0, 2.03),
+        tls_handshake=lambda h, p, t: TlsInfo(not_after=datetime(2027, 1, 9, tzinfo=UTC)),
+        clock=fake_clock(0.0, 0.01, 1.0, 1.02, 2.0, 2.03, 3.0, 3.04),
+        now=lambda: NOW,
     )
 
     assert [(r.target, r.type, r.ok) for r in results] == [
         ("example-dns", "dns", True),
         ("example-http", "http", True),
         ("example-tcp", "tcp", True),
+        ("example-cert", "tls", True),
     ]
     assert results[2].latency_ms == pytest.approx(30.0)
+    assert results[3].detail["days_to_expiry"] == 31.0
 
 
 def test_run_checks_isola_excecao_inesperada():

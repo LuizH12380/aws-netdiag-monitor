@@ -47,6 +47,35 @@ def test_alvo_tcp_publica_tcp_connect_time_e_nao_check_latency():
     assert by_target[None]["FailedTargets"]["Value"] == 1
 
 
+def test_alvo_tls_publica_latencia_e_dias_ate_o_vencimento():
+    tls_ok = CheckResult(
+        target="example-cert",
+        type="tls",
+        ok=True,
+        latency_ms=40.0,
+        detail={"port": 443, "days_to_expiry": 30.5},
+    )
+    tls_fail = CheckResult(
+        target="expired-cert", type="tls", ok=False, error="certificate has expired"
+    )
+
+    data = build_metric_data([tls_ok, tls_fail], timestamp=NOW)
+
+    by_target = {}
+    for point in data:
+        target = point["Dimensions"][0]["Value"] if point["Dimensions"] else None
+        by_target.setdefault(target, {})[point["MetricName"]] = point
+    assert set(by_target["example-cert"]) == {
+        "CheckSuccess",
+        "CheckLatency",
+        "TlsCertDaysToExpiry",
+    }
+    assert by_target["example-cert"]["CheckLatency"]["Value"] == 40.0
+    assert by_target["example-cert"]["TlsCertDaysToExpiry"]["Value"] == 30.5
+    assert by_target["example-cert"]["TlsCertDaysToExpiry"]["Unit"] == "None"
+    assert set(by_target["expired-cert"]) == {"CheckSuccess"}
+
+
 def test_namespace_padrao():
     assert NAMESPACE == "NetDiagMonitor"
 
