@@ -10,24 +10,28 @@
 
 Monitor de rede **serverless** com observabilidade no **CloudWatch**. Uma regra agendada do
 **EventBridge** dispara, a cada 5 minutos, uma **Lambda Python** que checa uma lista
-configurável de alvos (**DNS**, **HTTP** e **TCP**), publica **métricas customizadas** por
-alvo (sucesso/falha e latência), escreve **logs JSON estruturados** e alimenta **alarmes**
-(falha consecutiva, latência alta, conexão TCP lenta, **burn rate do SLO**, erro do próprio
-monitor) que notificam um tópico **SNS**, além de um **dashboard** — tudo em **Terraform**.
+configurável de alvos (**DNS**, **HTTP**, **TCP** e **TLS**), publica **métricas
+customizadas** por alvo (sucesso/falha, latência e dias até o vencimento do certificado),
+escreve **logs JSON estruturados** e alimenta **alarmes** (falha consecutiva, latência alta,
+conexão TCP lenta, certificado vencendo, **burn rate do SLO** rápido e lento, erro do próprio
+monitor) que notificam dois tópicos **SNS** (página e ticket), além de um **dashboard** — tudo
+em **Terraform**.
 
 Roda inteiro na **LocalStack** (sem conta AWS) e está pronto para uma conta real.
 
 ## Destaques
 
-- **SLO com burn rate multi-janela**: alarme composto `ALARM(1 h) AND ALARM(5 min)` sobre
-  `(1 − SLI) / (1 − SLO)`, no padrão do *SRE Workbook* ([fórmula](#slo-e-burn-rate)).
-- **Três tipos de checagem** (DNS, HTTP, TCP connect) com timeout total e métricas próprias.
+- **SLO com burn rate multi-janela, página e ticket**: alarmes compostos
+  `ALARM(1 h) AND ALARM(5 min)` (14,4×, página) e `ALARM(6 h) AND ALARM(30 min)` (6×, ticket)
+  sobre `(1 − SLI) / (1 − SLO)`, no padrão do *SRE Workbook* ([fórmula](#slo-e-burn-rate)).
+- **Quatro tipos de checagem** (DNS, HTTP, TCP connect, handshake TLS) com timeout total e
+  métricas próprias; o TLS avisa **dias antes** de o certificado vencer.
 - **Alarmes que pensam no sistema**: ausência de dados conta como falha; o monitor tem o
   próprio alarme de erro.
-- **Infra testada em duas camadas**: `terraform test` com `mock_provider` (19 cenários, sem
+- **Infra testada em duas camadas**: `terraform test` com `mock_provider` (27 cenários, sem
   nuvem) e integração ponta a ponta na LocalStack (apply → invocar → conferir → destroy) no CI.
 - **Requisitos antes do código**: changes [OpenSpec](openspec/) com cenários, TDD (`test:`
-  antes de `feat:` no histórico) e [6 ADRs](docs/adr/README.md).
+  antes de `feat:` no histórico) e [7 ADRs](docs/adr/README.md).
 - **Pronto para conta real**: IAM de menor privilégio, tags padrão e estimativa de custo.
 
 ## Por que existe
@@ -46,7 +50,8 @@ Projeto de portfólio para exercitar **observabilidade** e **pensamento sistêmi
   agendamento e dashboard; a integração aplica tudo de verdade na LocalStack.
 - **Decisões registradas** em [ADRs](docs/adr/README.md): sem ICMP na Lambda, PutMetricData
   vs EMF, LocalStack vs conta real, reuso do [netdiag-cli](https://github.com/LuizH12380/netdiag-cli),
-  TCP com métrica própria e burn rate com alarme composto.
+  TCP com métrica própria e burn rate com alarme composto, TLS com métrica de dias e
+  alertas de ticket separados dos de página.
 
 ## Arquitetura
 
@@ -56,16 +61,22 @@ flowchart LR
     L -->|DNS getaddrinfo| D[(alvos DNS)]
     L -->|HTTP GET| H[(alvos HTTP)]
     L -->|TCP connect| T[(alvos TCP)]
-    L -->|PutMetricData<br/>NetDiagMonitor| M["CloudWatch Metrics<br/>CheckSuccess / CheckLatency /<br/>TcpConnectTime / FailedTargets"]
+    L -->|handshake TLS| S[(alvos TLS)]
+    L -->|PutMetricData<br/>NetDiagMonitor| M["CloudWatch Metrics<br/>CheckSuccess / CheckLatency /<br/>TcpConnectTime / TlsCertDaysToExpiry /<br/>FailedTargets"]
     L -->|stdout JSON| LG["CloudWatch Logs<br/>/aws/lambda/netdiag-monitor-dev"]
     M --> A1["Alarme: falha consecutiva<br/>(por alvo)"]
     M --> A2["Alarme: latência alta (dns/http)<br/>ou conexão TCP lenta (tcp)"]
     M --> BL["Burn rate 60 min<br/>(metric math)"]
     M --> BS["Burn rate 5 min<br/>(metric math)"]
     BL & BS --> A4["Alarme composto<br/>slo-fast-burn (AND)"]
+    M --> SL["Burn rate 6 h e 30 min<br/>(metric math)"]
+    SL --> A5["Alarme composto<br/>slo-slow-burn (AND)"]
+    M --> A6["Alarme: certificado<br/>vencendo (tls)"]
     LM["AWS/Lambda Errors"] --> A3["Alarme: erro do monitor"]
-    A1 & A2 & A3 & A4 -->|ALARM / OK| SNS["SNS netdiag-monitor-dev-alerts"]
+    A1 & A2 & A3 & A4 -->|ALARM / OK| SNS["SNS netdiag-monitor-dev-alerts<br/>(página)"]
+    A5 & A6 -->|ALARM / OK| TK["SNS netdiag-monitor-dev-tickets<br/>(ticket)"]
     SNS -.->|opcional| E["e-mail"]
+    TK -.->|opcional| E2["e-mail / ferramenta de tickets"]
     M --> DB["Dashboard CloudWatch<br/>(SLI, latência, burn rate, alarmes)"]
     LM --> DB
 ```
@@ -75,20 +86,25 @@ flowchart LR
 | Métrica (namespace `NetDiagMonitor`) | Unidade | Dimensão | Quando |
 |---|---|---|---|
 | `CheckSuccess` | 1 ou 0 | `Target` | toda checagem |
-| `CheckLatency` | ms | `Target` | sucesso de alvo `dns`/`http` |
+| `CheckLatency` | ms | `Target` | sucesso de alvo `dns`/`http`/`tls` |
 | `TcpConnectTime` | ms | `Target` | sucesso de alvo `tcp` |
+| `TlsCertDaysToExpiry` | dias (Unit `None`) | `Target` | sucesso de alvo `tls` |
 | `FailedTargets` | Count | — | uma vez por execução |
 
 | Alarme | Regra | Dado ausente |
 |---|---|---|
 | `<prefixo>-<alvo>-failing` | `Minimum(CheckSuccess) < 1` em 3 de 3 períodos de 5 min | **breaching** (monitor parado = falha) |
-| `<prefixo>-<alvo>-latency-high` (dns/http) | `Average(CheckLatency) > limiar` (padrão 1000 ms, por alvo) em 2 de 3 | notBreaching |
+| `<prefixo>-<alvo>-latency-high` (dns/http/tls) | `Average(CheckLatency) > limiar` (padrão 1000 ms, por alvo) em 2 de 3 | notBreaching |
 | `<prefixo>-<alvo>-tcp-connect-slow` (tcp) | `Average(TcpConnectTime) > limiar` (padrão 300 ms, por alvo) em 2 de 3 | notBreaching |
+| `<prefixo>-<alvo>-cert-expiring` (tls) | `Minimum(TlsCertDaysToExpiry) < limiar` (padrão 14 dias, por alvo) em 1 período | notBreaching |
 | `<prefixo>-<alvo>-slo-fast-burn` (composto) | `ALARM(burn-rate-60m) AND ALARM(burn-rate-5m)`, ver abaixo | — |
+| `<prefixo>-<alvo>-slo-slow-burn` (composto) | `ALARM(burn-rate-360m) AND ALARM(burn-rate-30m)`, ver abaixo | — |
 | `<prefixo>-lambda-errors` | `Sum(AWS/Lambda Errors) >= 1` em 1 período | notBreaching |
 
-Todos notificam o tópico SNS em `ALARM` e em `OK`, exceto os alarmes de janela
-`burn-rate-60m`/`burn-rate-5m`, que só alimentam o composto.
+Todos notificam em `ALARM` e em `OK`. **Página** (`<prefixo>-alerts`): falha, latência,
+conexão TCP, `slo-fast-burn` e erro da Lambda. **Ticket** (`<prefixo>-tickets`):
+`slo-slow-burn` e `cert-expiring`. Os alarmes de janela `burn-rate-<N>m` só alimentam os
+compostos e não notificam.
 
 ## SLO e burn rate
 
@@ -121,6 +137,7 @@ fração do orçamento consumida em w = burn_rate(w) × w / 30 dias
 |---|---|
 | 1 | consome o orçamento exatamente em 30 dias |
 | 14,4 | consome **2% do orçamento em 1 h** (14,4 × 1 h / 720 h); esgota em ~2 dias |
+| 6 | consome **5% do orçamento em 6 h** (6 × 6 h / 720 h); esgota em 5 dias |
 | 100 | 100% de falha: esgota em 7,2 h |
 
 Implementação (por alvo, [ADR 0006](docs/adr/0006-tcp-e-burn-rate.md)):
@@ -137,6 +154,34 @@ falham na última hora **e** a última checagem falhou. Variáveis: `burn_rate_t
 (14.4), `burn_rate_long_window_minutes` (60), `burn_rate_short_window_minutes` (5),
 `burn_rate_alarm_enabled` (true). O Terraform rejeita combinações impossíveis (limiar ×
 orçamento > 1, janela curta ≥ longa ou menor que o intervalo de checagem).
+
+### Burn rate lento (ticket)
+
+O par rápido só vê incêndios. Um alvo que falha 10% das checagens o dia inteiro tem burn rate
+10: abaixo de 14,4, mas esgota o orçamento em 3 dias. O segundo par do *SRE Workbook* cobre
+esse caso **sem acordar ninguém**:
+
+- `<prefixo>-<alvo>-burn-rate-360m` e `<prefixo>-<alvo>-burn-rate-30m`: mesma expressão,
+  períodos de 21600 s e 1800 s, `>= 6`;
+- `<prefixo>-<alvo>-slo-slow-burn`: composto `ALARM(360m) AND ALARM(30m)` que notifica o
+  tópico **`<prefixo>-tickets`** (assinatura opcional com `ticket_email`).
+
+Com checagens a cada 5 min, a janela de 6 h tem 72 pontos: dispara com 5 ou mais falhas em
+6 h (≥ 6% de falha) **e** pelo menos 1 das 6 checagens da última meia hora com falha.
+Variáveis: `slow_burn_threshold` (6), `slow_burn_long_window_minutes` (360, até 1440),
+`slow_burn_short_window_minutes` (30), `slow_burn_alarm_enabled` (true). As janelas do par
+lento devem ser maiores que as do rápido (os nomes dos alarmes não podem colidir).
+
+## Vencimento de certificado (TLS)
+
+Alvos `tls` fazem conexão TCP + handshake TLS com verificação de cadeia e de nome
+(SNI = `host`), no mesmo timeout total. Certificado vencido, autoassinado ou com nome errado é
+**falha** (os clientes reais também quebrariam) e cai no alarme de falha consecutiva. Em
+sucesso, a Lambda publica `TlsCertDaysToExpiry` (dias com fração até o `notAfter`) e o
+alarme `cert-expiring` abre um **ticket** quando faltam menos de 14 dias
+(`cert_expiry_threshold_days` por alvo ou `default_cert_expiry_threshold_days`). Com
+renovação automática a 30 dias do vencimento (Let's Encrypt), 14 dias significa que a
+renovação já falha há duas semanas. Detalhes no [ADR 0007](docs/adr/0007-tls-e-burn-rate-lento.md).
 
 ## Instalação
 
@@ -237,6 +282,31 @@ netdiag-monitor-dev-local-dns-burn-rate-60m [3600, '(1 - success) * 100 / (100 -
 netdiag-monitor-dev-local-dns-burn-rate-5m ['(1 - success) * 100 / (100 - 99)', 300] 14.4
 ```
 
+Com alvos `tls` (execução real em 2026-12-09 na LocalStack 4.9; `localhost.localstack.cloud`
+serve um certificado público, `192.0.2.1` não responde):
+
+```bash
+terraform apply -var use_localstack=true \
+  -var 'targets=[{"name":"local-dns","type":"dns","host":"localhost"},
+                 {"name":"localstack-tls","type":"tls","host":"localhost.localstack.cloud","port":4566},
+                 {"name":"blackhole-tls","type":"tls","host":"192.0.2.1","timeout":1}]'
+```
+
+```text
+{"level":"INFO","event":"check","target":"local-dns","type":"dns","ok":true,"latency_ms":7.925,"error":null,"addresses":["::1","127.0.0.1"]}
+{"level":"INFO","event":"check","target":"localstack-tls","type":"tls","ok":true,"latency_ms":21.358,"error":null,"port":4566,"days_to_expiry":49.14,"not_after":"2027-01-27T20:34:28+00:00"}
+{"level":"WARNING","event":"check","target":"blackhole-tls","type":"tls","ok":false,"latency_ms":null,"error":"timeout após 1s","port":443}
+{"level":"WARNING","event":"summary","total":3,"failed":1,"failed_targets":["blackhole-tls"],"duration_ms":1029.8}
+```
+
+Alarmes logo depois: `localstack-tls-cert-expiring` em `OK` (49 dias > 14),
+`blackhole-tls-failing` em `ALARM`, e os compostos ligados ao tópico certo:
+
+```text
+netdiag-monitor-dev-local-dns-slo-fast-burn ALARM("...-local-dns-burn-rate-60m") AND ALARM("...-local-dns-burn-rate-5m") -> netdiag-monitor-dev-alerts
+netdiag-monitor-dev-local-dns-slo-slow-burn ALARM("...-local-dns-burn-rate-360m") AND ALARM("...-local-dns-burn-rate-30m") -> netdiag-monitor-dev-tickets
+```
+
 Para remover: `terraform destroy -var use_localstack=true ...` (mesmas variáveis).
 
 ### Configuração dos alvos
@@ -248,6 +318,8 @@ targets = [
     timeout = 3, latency_threshold_ms = 800 },
   { name = "example-com-443",  type = "tcp",  host = "example.com", port = 443,
     timeout = 2, connect_threshold_ms = 200 },
+  { name = "example-com-cert", type = "tls",  host = "example.com",
+    cert_expiry_threshold_days = 21 },
 ]
 ```
 
@@ -258,11 +330,14 @@ targets = [
   completar dentro do `timeout` (limite **total**: resolução + tentativa em cada endereço
   com o tempo que sobrou); publica `TcpConnectTime` (inclui a resolução do nome; use um IP
   literal para medir só o handshake).
+- `tls`: conexão + handshake TLS com `host:port` (porta padrão 443) verificando cadeia e nome;
+  latência (`CheckLatency`) = conexão + handshake; publica também `TlsCertDaysToExpiry`.
 - **ICMP não é suportado**: a Lambda não permite sockets raw ([ADR 0003](docs/adr/0003-sem-icmp-na-lambda.md)).
 
 Outras variáveis: `check_interval_minutes` (5), `failure_evaluation_periods` (3),
 `default_latency_threshold_ms` (1000), `default_tcp_connect_threshold_ms` (300),
-`slo_target_percent` (99), variáveis de burn rate (acima), `alarm_email`, `schedule_enabled`, `log_retention_days`
+`default_cert_expiry_threshold_days` (14), `slo_target_percent` (99), variáveis de burn rate
+rápido e lento (acima), `alarm_email` (página), `ticket_email` (ticket), `schedule_enabled`, `log_retention_days`
 (14), `lambda_timeout_seconds` (60 — as checagens são sequenciais), `env`, `project_name`.
 
 ## Publicar numa conta real
@@ -289,17 +364,19 @@ Outras variáveis: `check_interval_minutes` (5), `failure_evaluation_periods` (3
 | Lambda (128 MB, ~1,5 s) | 8.640 invocações, ~1.700 GB-s | 1 M invocações / 400.000 GB-s | US$ 0 |
 | EventBridge (regra agendada) | 8.640 eventos | eventos agendados não são cobrados | US$ 0 |
 | CloudWatch métricas customizadas | 5 métricas (2×2 + `FailedTargets`) | 10 métricas | US$ 0 |
-| CloudWatch alarmes padrão | 9 (falha, latência e 2 janelas de burn rate por alvo + erro da Lambda) | 10 métricas de alarme | US$ 0 |
-| CloudWatch alarmes compostos | 2 (burn rate, um por alvo) | não há | US$ 1,00 (US$ 0,50 cada) |
+| CloudWatch alarmes padrão | 13 (falha, latência e 4 janelas de burn rate por alvo + erro da Lambda) | 10 métricas de alarme | US$ 0,30 (3 × US$ 0,10) |
+| CloudWatch alarmes compostos | 4 (burn rate rápido e lento, dois por alvo) | não há | US$ 2,00 (US$ 0,50 cada) |
 | CloudWatch dashboard | 1 | 3 dashboards | US$ 0 |
 | PutMetricData | 8.640 chamadas | 1 M requisições de API | US$ 0 |
 | CloudWatch Logs | < 50 MB | 5 GB | US$ 0 |
-| SNS (e-mail) | poucas notificações | 1.000 e-mails | US$ 0 |
+| SNS (2 tópicos, e-mail) | poucas notificações | 1.000 e-mails | US$ 0 |
 
-Total estimado: **~US$ 1/mês**, só dos alarmes compostos; com `burn_rate_alarm_enabled =
-false` volta a US$ 0. Fora do nível gratuito, cada alvo extra custa ~US$ 0,60/mês (2 métricas
-a US$ 0,30) + US$ 0,40 (4 alarmes padrão a US$ 0,10) + US$ 0,50 (1 composto). Confira sempre
-a página de preços atual.
+Total estimado: **~US$ 2,30/mês**, quase só dos alarmes compostos; com
+`slow_burn_alarm_enabled = false` cai para ~US$ 1 e, desligando também
+`burn_rate_alarm_enabled`, volta a US$ 0. Fora do nível gratuito, cada alvo extra custa
+~US$ 0,60/mês (2 métricas a US$ 0,30) + US$ 0,60 (6 alarmes padrão a US$ 0,10) + US$ 1,00
+(2 compostos); um alvo `tls` soma mais US$ 0,40 (`TlsCertDaysToExpiry` + `cert-expiring`).
+Confira sempre a página de preços atual.
 
 ## Diferenças entre LocalStack e AWS
 
@@ -309,6 +386,10 @@ a página de preços atual.
 - A LocalStack **não avalia** alarmes de metric math nem compostos (registra "alarm
   configuration not yet supported"): os de burn rate ficam em `INSUFFICIENT_DATA`. A
   integração confere expressão, períodos e regra; o disparo só é observável numa conta real.
+- O alvo `tls` de integração usa o certificado público que a LocalStack baixa na partida para
+  `localhost.localstack.cloud`; se ela estiver sem internet, serve um autoassinado e a
+  checagem falha por verificação (o teste aceita os dois desfechos). O alarme
+  `cert-expiring` é um alarme de métrica comum e é avaliado pela LocalStack.
 - A LocalStack não envia e-mail do SNS e não aplica políticas IAM por padrão.
 - **Contorno de bug:** na LocalStack 4.9, alarmes criados com tags quebram o `DescribeAlarms`
   no protocolo JSON do provider AWS v6 (`KeyError: 'Tags'`). Por isso os alarmes usam um
@@ -327,13 +408,13 @@ a página de preços atual.
 .
 ├── src/netdiag_monitor/      # código da Lambda (só stdlib + boto3 do runtime)
 │   ├── config.py             # validação dos alvos (TARGETS_JSON)
-│   ├── checks.py             # check_dns / check_http / check_tcp / run_checks (núcleo com dublês)
-│   ├── adapters.py           # I/O real: getaddrinfo com timeout, urllib sem redirect, TCP connect
+│   ├── checks.py             # check_dns / check_http / check_tcp / check_tls / run_checks (núcleo com dublês)
+│   ├── adapters.py           # I/O real: getaddrinfo com timeout, urllib sem redirect, TCP connect, handshake TLS
 │   ├── metrics.py            # build_metric_data + publish_metrics (lotes de 20)
 │   ├── logs.py               # eventos JSON de uma linha
 │   └── handler.py            # lambda_handler
 ├── tests/                    # unitários (pytest + moto) e integration/ (LocalStack)
-├── infra/                    # Terraform: Lambda, IAM, EventBridge, alarmes (incl. burn rate), SNS, dashboard
+├── infra/                    # Terraform: Lambda, IAM, EventBridge, alarmes (incl. burn rate e TLS), SNS, dashboard
 │   └── tests/                # terraform test com mock_provider
 ├── docs/adr/                 # decisões de arquitetura
 ├── openspec/                 # specs vivas e changes arquivadas
@@ -345,7 +426,7 @@ a página de preços atual.
 ## Especificação e decisões
 
 - Spec viva: [`openspec/specs/network-monitor/spec.md`](openspec/specs/network-monitor/spec.md)
-- Changes arquivadas (origem do projeto; TCP + burn rate): [`openspec/changes/archive/`](openspec/changes/archive/)
+- Changes arquivadas (origem do projeto; TCP + burn rate; TLS + burn rate lento): [`openspec/changes/archive/`](openspec/changes/archive/)
 - Histórico de versões: [`CHANGELOG.md`](CHANGELOG.md)
 - ADRs: [`docs/adr/`](docs/adr/README.md)
 
@@ -353,8 +434,8 @@ a página de preços atual.
 
 - [x] Checagem **TCP connect** com métrica e alarme próprios (v0.2.0).
 - [x] Alarme de **burn rate** multi-janela do SLO (v0.2.0).
-- [ ] Segundo par de janelas de burn rate (6 h / 30 min, 6×) para alertas de ticket, não de página.
-- [ ] Checagem TLS (dias até o vencimento do certificado) como métrica.
+- [x] Segundo par de janelas de burn rate (6 h / 30 min, 6×) para alertas de ticket, não de página (v0.3.0).
+- [x] Checagem TLS (dias até o vencimento do certificado) como métrica com alarme (v0.3.0).
 - [ ] Checagens em paralelo (threads) para listas maiores de alvos.
 - [ ] Opção de **EMF** no lugar de PutMetricData para alto volume ([ADR 0004](docs/adr/0004-putmetricdata-vs-emf.md)).
 - [ ] Extrair um pacote `netdiag-core` compartilhado com o netdiag-cli ([ADR 0005](docs/adr/0005-reuso-do-netdiag-cli.md)).
