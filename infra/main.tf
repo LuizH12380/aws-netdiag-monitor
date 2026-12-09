@@ -12,10 +12,12 @@ locals {
   targets_by_name = { for t in var.targets : t.name => t }
   tcp_targets     = { for k, t in local.targets_by_name : k => t if t.type == "tcp" }
   non_tcp_targets = { for k, t in local.targets_by_name : k => t if t.type != "tcp" }
+  tls_targets     = { for k, t in local.targets_by_name : k => t if t.type == "tls" }
   burn_targets    = var.burn_rate_alarm_enabled ? local.targets_by_name : {}
+  slow_targets    = var.slow_burn_alarm_enabled ? local.targets_by_name : {}
 
   # Atributos que só o Terraform usa (alarmes) e não vão para a Lambda.
-  terraform_only_attrs = ["latency_threshold_ms", "connect_threshold_ms"]
+  terraform_only_attrs = ["latency_threshold_ms", "connect_threshold_ms", "cert_expiry_threshold_days"]
 
   # Remove atributos nulos: a Lambda aplica os próprios padrões.
   targets_json = jsonencode([
@@ -85,7 +87,7 @@ resource "aws_iam_role_policy" "lambda" {
 
 resource "aws_lambda_function" "monitor" {
   function_name    = local.prefix
-  description      = "Checa alvos DNS/HTTP/TCP e publica métricas no CloudWatch"
+  description      = "Checa alvos DNS/HTTP/TCP/TLS e publica métricas no CloudWatch"
   role             = aws_iam_role.lambda.arn
   runtime          = "python3.13"
   handler          = "netdiag_monitor.handler.lambda_handler"
@@ -139,4 +141,16 @@ resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = var.alarm_email
+}
+
+# Alertas de ticket (não acordam ninguém): burn rate lento e vencimento de certificado.
+resource "aws_sns_topic" "tickets" {
+  name = "${local.prefix}-tickets"
+}
+
+resource "aws_sns_topic_subscription" "ticket_email" {
+  count     = var.ticket_email == "" ? 0 : 1
+  topic_arn = aws_sns_topic.tickets.arn
+  protocol  = "email"
+  endpoint  = var.ticket_email
 }

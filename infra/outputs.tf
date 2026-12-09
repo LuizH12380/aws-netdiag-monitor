@@ -34,13 +34,24 @@ output "alarm_names" {
     [for a in aws_cloudwatch_metric_alarm.target_failing : a.alarm_name],
     [for a in aws_cloudwatch_metric_alarm.target_latency : a.alarm_name],
     [for a in aws_cloudwatch_metric_alarm.target_tcp_connect : a.alarm_name],
+    [for a in aws_cloudwatch_metric_alarm.target_cert_expiry : a.alarm_name],
     [for a in aws_cloudwatch_metric_alarm.slo_burn_long : a.alarm_name],
     [for a in aws_cloudwatch_metric_alarm.slo_burn_short : a.alarm_name],
+    [for a in aws_cloudwatch_metric_alarm.slo_slow_burn_long : a.alarm_name],
+    [for a in aws_cloudwatch_metric_alarm.slo_slow_burn_short : a.alarm_name],
     [aws_cloudwatch_metric_alarm.lambda_errors.alarm_name],
   )
 }
 
 output "composite_alarm_names" {
-  description = "Alarmes compostos de burn rate do SLO (os que notificam)."
-  value       = [for a in aws_cloudwatch_composite_alarm.slo_fast_burn : a.alarm_name]
+  description = "Alarmes compostos de burn rate do SLO (os que notificam): rápidos (página) e lentos (ticket)."
+  value = concat(
+    [for a in aws_cloudwatch_composite_alarm.slo_fast_burn : a.alarm_name],
+    [for a in aws_cloudwatch_composite_alarm.slo_slow_burn : a.alarm_name],
+  )
+}
+
+output "ticket_topic_arn" {
+  description = "Tópico SNS dos alertas de ticket (burn rate lento, vencimento de certificado)."
+  value       = aws_sns_topic.tickets.arn
 }
