@@ -1,12 +1,22 @@
 """Adaptadores reais testados só com recursos locais (loopback), sem rede externa."""
 
 import socket
+import ssl
 import threading
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import trustme
 
-from netdiag_monitor.adapters import HttpResponse, http_get, system_resolve, tcp_connect
+from netdiag_monitor.adapters import (
+    HttpResponse,
+    TlsInfo,
+    http_get,
+    system_resolve,
+    tcp_connect,
+    tls_handshake,
+)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -142,3 +152,81 @@ class _FakeSocket:
 
     def close(self):
         self.closed = True
+
+
+# ---------- tls_handshake (servidor TLS de loopback com CA de teste) ----------
+
+CERT_NOT_AFTER = datetime(2031, 5, 17, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(scope="module")
+def test_ca():
+    return trustme.CA()
+
+
+@pytest.fixture
+def tls_server(test_ca):
+    """Aceita conexões TLS em 127.0.0.1 com certificado de ``localhost``/``127.0.0.1``."""
+    cert = test_ca.issue_cert("localhost", "127.0.0.1", not_after=CERT_NOT_AFTER)
+    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    cert.configure_cert(server_ctx)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    listener.settimeout(5)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                with server_ctx.wrap_socket(conn, server_side=True):
+                    pass
+            except (OSError, ssl.SSLError):
+                pass  # cliente que recusa o certificado derruba o handshake
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    yield listener.getsockname()[1]
+    listener.close()
+
+
+@pytest.fixture
+def trusting_context(test_ca):
+    ctx = ssl.create_default_context()
+    test_ca.configure_trust(ctx)
+    return ctx
+
+
+def test_tls_handshake_devolve_vencimento_do_certificado(tls_server, trusting_context):
+    info = tls_handshake("localhost", tls_server, 3.0, context=trusting_context)
+
+    assert info == TlsInfo(not_after=CERT_NOT_AFTER)
+
+
+def test_tls_handshake_verifica_o_nome_do_host(tls_server, trusting_context):
+    with pytest.raises(ssl.SSLCertVerificationError, match=r"(?i)hostname|match"):
+        tls_handshake("127.0.0.2", tls_server, 3.0, context=trusting_context, resolver=_to_loopback)
+
+
+def test_tls_handshake_rejeita_ca_nao_confiavel(tls_server):
+    # contexto padrão: só as CAs do sistema, que não incluem a CA de teste
+    with pytest.raises(ssl.SSLCertVerificationError):
+        tls_handshake("localhost", tls_server, 3.0)
+
+
+def test_tls_handshake_porta_fechada_levanta_connection_refused(closed_port):
+    with pytest.raises(ConnectionRefusedError):
+        tls_handshake("127.0.0.1", closed_port, 2.0)
+
+
+def test_tls_handshake_timeout_quando_o_servidor_nao_responde(open_port):
+    # o listen aceita o TCP, mas ninguém fala TLS: o handshake estoura o tempo restante
+    with pytest.raises(TimeoutError):
+        tls_handshake("127.0.0.1", open_port, 0.5)
+
+
+def _to_loopback(host, timeout):
+    return ["127.0.0.1"]
