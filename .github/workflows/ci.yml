@@ -14,7 +14,7 @@ jobs:
     env:
       OPENSPEC_TELEMETRY: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
@@ -68,7 +68,7 @@ jobs:
       AWS_DEFAULT_REGION: us-east-1
       LOCALSTACK_ENDPOINT: http://localhost:4566
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
       - uses: hashicorp/setup-terraform@v3
