@@ -19,9 +19,11 @@ from netdiag_monitor.adapters import (
     HttpGet,
     Resolver,
     TcpConnect,
+    TlsHandshake,
     http_get,
     system_resolve,
     tcp_connect,
+    tls_handshake,
 )
 from netdiag_monitor.checks import run_checks
 from netdiag_monitor.config import ConfigError, load_targets
@@ -36,6 +38,7 @@ def run(
     resolver: Resolver = system_resolve,
     http_get: HttpGet = http_get,
     tcp_connect: TcpConnect = tcp_connect,
+    tls_handshake: TlsHandshake = tls_handshake,
     clock: Clock = time.perf_counter,
     write: Writer = print,
 ) -> dict[str, Any]:
@@ -51,7 +54,12 @@ def run(
 
     start = clock()
     results = run_checks(
-        targets, resolver=resolver, http_get=http_get, tcp_connect=tcp_connect, clock=clock
+        targets,
+        resolver=resolver,
+        http_get=http_get,
+        tcp_connect=tcp_connect,
+        tls_handshake=tls_handshake,
+        clock=clock,
     )
     duration_ms = (clock() - start) * 1000
 

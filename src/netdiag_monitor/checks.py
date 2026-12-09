@@ -1,10 +1,11 @@
-"""Checagens DNS, HTTP e TCP (núcleo testável com dublês)."""
+"""Checagens DNS, HTTP, TCP e TLS (núcleo testável com dublês)."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from netdiag_monitor.adapters import (
@@ -12,9 +13,11 @@ from netdiag_monitor.adapters import (
     HttpGet,
     Resolver,
     TcpConnect,
+    TlsHandshake,
     http_get,
     system_resolve,
     tcp_connect,
+    tls_handshake,
 )
 from netdiag_monitor.config import Target
 
@@ -107,13 +110,53 @@ def check_tcp(
     return CheckResult(target.name, target.type, True, elapsed_ms, detail=detail)
 
 
+Now = Callable[[], datetime]
+SECONDS_PER_DAY = 86400
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def check_tls(
+    target: Target,
+    *,
+    tls_handshake: TlsHandshake = tls_handshake,
+    clock: Clock = time.perf_counter,
+    now: Now = _utcnow,
+) -> CheckResult:
+    """Handshake TLS com ``target.host:target.port``; sucesso se o certificado for válido.
+
+    Latência = conexão + handshake. O detalhe traz ``days_to_expiry`` (dias, com fração, até
+    o ``notAfter`` do certificado) e ``not_after`` em ISO 8601.
+    """
+    assert target.host is not None and target.port is not None
+    detail: dict[str, Any] = {"port": target.port}
+    start = clock()
+    try:
+        info = tls_handshake(target.host, target.port, target.timeout)
+    except TimeoutError:
+        clock()
+        return _fail(target, f"timeout após {target.timeout:g}s", detail)
+    except OSError as exc:
+        clock()
+        return _fail(target, _describe(exc), detail)
+    elapsed_ms = (clock() - start) * 1000
+    days = (info.not_after - now()).total_seconds() / SECONDS_PER_DAY
+    detail["days_to_expiry"] = round(days, 2)
+    detail["not_after"] = info.not_after.isoformat()
+    return CheckResult(target.name, target.type, True, elapsed_ms, detail=detail)
+
+
 def run_checks(
     targets: Sequence[Target],
     *,
     resolver: Resolver = system_resolve,
     http_get: HttpGet = http_get,
     tcp_connect: TcpConnect = tcp_connect,
+    tls_handshake: TlsHandshake = tls_handshake,
     clock: Clock = time.perf_counter,
+    now: Now = _utcnow,
 ) -> list[CheckResult]:
     """Checa todos os alvos em sequência; exceção inesperada em um alvo vira falha dele."""
     results: list[CheckResult] = []
@@ -123,6 +166,8 @@ def run_checks(
                 result = check_dns(target, resolver=resolver, clock=clock)
             elif target.type == "tcp":
                 result = check_tcp(target, tcp_connect=tcp_connect, clock=clock)
+            elif target.type == "tls":
+                result = check_tls(target, tls_handshake=tls_handshake, clock=clock, now=now)
             else:
                 result = check_http(target, http_get=http_get, clock=clock)
         except Exception as exc:

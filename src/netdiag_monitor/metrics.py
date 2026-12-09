@@ -22,8 +22,8 @@ def build_metric_data(
     results: Sequence[CheckResult], *, timestamp: datetime
 ) -> list[dict[str, Any]]:
     """Monta os pontos: ``CheckSuccess`` por alvo; em sucesso, ``TcpConnectTime`` para alvos
-    ``tcp`` ou ``CheckLatency`` para os demais; e ``FailedTargets`` (sem dimensão) uma vez
-    por execução."""
+    ``tcp`` ou ``CheckLatency`` para os demais, mais ``TlsCertDaysToExpiry`` para alvos
+    ``tls``; e ``FailedTargets`` (sem dimensão) uma vez por execução."""
     data: list[dict[str, Any]] = []
     for result in results:
         dims = [{"Name": "Target", "Value": result.target}]
@@ -44,6 +44,17 @@ def build_metric_data(
                     "Timestamp": timestamp,
                     "Value": round(result.latency_ms, 3),
                     "Unit": "Milliseconds",
+                }
+            )
+        days = result.detail.get("days_to_expiry")
+        if result.ok and result.type == "tls" and days is not None:
+            data.append(
+                {
+                    "MetricName": "TlsCertDaysToExpiry",
+                    "Dimensions": dims,
+                    "Timestamp": timestamp,
+                    "Value": days,
+                    "Unit": "None",  # o CloudWatch não tem unidade "dias"
                 }
             )
     data.append(
