@@ -10,3 +10,4 @@ Decisões de arquitetura no formato [MADR](https://adr.github.io/madr/) (versão
 | [0004](0004-putmetricdata-vs-emf.md) | Métricas via PutMetricData (e não EMF) | Aceito | 2026-12-07 |
 | [0005](0005-reuso-do-netdiag-cli.md) | Copiar a lógica mínima do netdiag-cli em vez de usá-lo como dependência | Aceito | 2026-12-07 |
 | [0006](0006-tcp-e-burn-rate.md) | Checagem TCP com métrica própria e burn rate multi-janela com alarme composto | Aceito | 2026-12-07 |
+| [0007](0007-tls-e-burn-rate-lento.md) | Checagem TLS com métrica de dias e burn rate lento num tópico de tickets | Aceito | 2026-12-09 |
