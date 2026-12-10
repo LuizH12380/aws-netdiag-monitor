@@ -33,7 +33,6 @@ build/
 .env
 .env.*
 *.pem
-.claude/settings.local.json
 
 # Editores / SO
 .idea/
